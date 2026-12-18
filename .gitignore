@@ -23,3 +23,6 @@ htmlcov/
 # Local outputs
 /output/
 /scratch/
+
+# Wheels downloaded or built by hand
+*.whl
