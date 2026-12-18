@@ -775,6 +775,10 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
   chromosome), where segmenting 96 samples takes 0.7 s. With 833 targets per
   chromosome (19992 in all), 200 profiles take 45 s and the 96 samples 19 s.
   Without blocks, on the same machine: 2 s, 12 s, 0.4 s, 26 s and 7 s.
+  Fitting the gene offsets takes 0.1 s for 1000 targets in 40 genes (30
+  members), 0.7 s for 4992 in 199 (60 members) and 2.9 s for 19992 in 799; the
+  prior, with the analytic gradient of its marginal likelihood, takes most
+  of it (5.6 s for 19992 targets with finite differences).
 - In the example run, β = 12.9 for α = 0.05 (16.0 for α = 0.01). A segment of
   one target inside a chromosome needs two breakpoints, so roughly
   |T| > √(2β) = 5.1, where T is the deviation of that target in units of its
