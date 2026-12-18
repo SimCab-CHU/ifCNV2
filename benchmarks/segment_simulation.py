@@ -25,19 +25,23 @@ Every run goes through ``normalize`` (no GC correction), ``select_pon``,
     pair 0.01     the default with alpha = 0.01
 
 Part 1 checks the calibration of the penalty itself: on profiles simulated
-from the fitted model (not from the counts), the fraction with at least one
-breakpoint, against alpha.
+from the fitted model (within-block noise, correlations and gene offsets of
+the run; not from the counts), the fraction that get at least one breakpoint
+with the penalty of the run, against alpha.
 
 Part 2 gives, for samples without CNV, the fraction with at least one
 breakpoint, the standard deviation of t over the segments that span a
 whole one-gene chromosome (1 if t is calibrated; ``pair, no offset`` is the
-default without the gene offset in the standard error), and, for the default,
-the number of breakpoints at a boundary between two genes and inside genes.
+default without the gene offset in the standard error) and, for the default,
+over the segments that span a whole two-gene chromosome (``pair, two
+genes``), and the number of breakpoints at a boundary between two genes and
+inside genes.
 
 Part 3 gives, for each CNV size and sign, in runs without gene offsets
 (the first tau), the fraction found (a segment with a reciprocal overlap of at
 least 50 % and the sign of the CNV), the fraction found with exact bounds, and
-the median |t| of the segments found.
+the median |t| of the segments found; part 3b, the fraction found by the
+default for every tau.
 
     python benchmarks/segment_simulation.py --replicates 10
 """
@@ -58,7 +62,6 @@ from ifcnv.normalize import normalize
 from ifcnv.pon import chromosome_blocks, select_pon
 from ifcnv.segment import (
     Chain,
-    calibrate_penalty,
     neighbour_gaps,
     null_profiles,
     optimal_partition,
@@ -143,20 +146,17 @@ def simulate(
     return RunCounts(targets, counts), cnvs
 
 
-def realised_alpha(result, noise, pon, targets, alpha: float, profiles: int, seed: int) -> float:
-    """Fraction of profiles simulated from the fitted model that get a breakpoint."""
-    in_pon = pon.samples["in_pon"].to_numpy(dtype=bool)
-    factors = noise.factors.to_numpy(dtype=float)
-    typical = np.median(noise.sd.to_numpy(dtype=float)[:, in_pon] / factors[in_pon], axis=1)
-    rho = result.correlation.rho
-    chains = chromosome_blocks(targets["chrom"].to_numpy())
-    penalty = calibrate_penalty(typical, rho, chains, alpha=alpha, simulations=2000, seed=seed)
-    rng = np.random.default_rng(seed + 1)
+def realised_alpha(result, targets: pd.DataFrame, profiles: int, seed: int) -> float:
+    """Fraction of profiles simulated from the fitted model (a typical sample)
+    that get a breakpoint with the penalty of the run."""
+    sigma, rho, blocks, tau = result.typical_sd, result.rho, result.blocks, result.offset_sd
+    rng = np.random.default_rng(seed)
     any_breakpoint = np.zeros(profiles, dtype=bool)
-    for rows in chains:
-        r = rho[rows.start : rows.stop - 1]
-        chain = Chain(null_profiles(typical[rows], r, profiles, rng), typical[rows], r)
-        any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, penalty)])
+    for rows in chromosome_blocks(targets["chrom"].to_numpy()):
+        r, b = rho[rows.start : rows.stop - 1], blocks[rows]
+        x = null_profiles(sigma[rows], r, profiles, rng, b, tau)
+        chain = Chain(x, sigma[rows], r, b, tau**2)
+        any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, result.penalty)])
     return float(any_breakpoint.mean())
 
 
@@ -167,26 +167,21 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, part1: bool) -> list[dict]:
     noise = fit_noise(pon.log2_ratio, normalized.log2_depth, targets, pon)
     position = pd.Series(np.arange(len(targets)), index=targets["name"])
     chrom = targets["chrom"].to_numpy()
-    one_gene = {
-        c: int((chrom == c).sum())
-        for c in np.unique(chrom)
-        if len(np.unique(gene[chrom == c])) == 1
-    }
+    genes_of = {c: len(np.unique(gene[chrom == c])) for c in np.unique(chrom)}
+    one_gene = {c: int((chrom == c).sum()) for c, k in genes_of.items() if k == 1}
+    two_genes = {c: int((chrom == c).sum()) for c, k in genes_of.items() if k == 2}
     with_cnv = {f"S{sample:02d}" for sample, *_ in cnvs}
     records = []
     for setting, config in SETTINGS.items():
         result = segment_run(pon.log2_ratio, noise, targets, pon, config)
         if part1 and setting in ("pair", "pair 0.01"):
-            for profiles_seed in (0,):
-                records.append(
-                    {
-                        "part": 1,
-                        "alpha": config.alpha,
-                        "realised": realised_alpha(
-                            result, noise, pon, targets, config.alpha, 4000, profiles_seed
-                        ),
-                    }
-                )
+            records.append(
+                {
+                    "part": 1,
+                    "alpha": config.alpha,
+                    "realised": realised_alpha(result, targets, 4000, seed=1),
+                }
+            )
         segments = result.segments.assign(
             first=lambda d: position[d["first_target"]].to_numpy(),
             last=lambda d: position[d["last_target"]].to_numpy(),
@@ -217,6 +212,12 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, part1: bool) -> list[dict]:
         if setting == "pair":
             unoffset = whole["log2_ratio"] / np.sqrt(whole["se"] ** 2 - result.offset_sd**2)
             records += [{"part": "t", "setting": "pair, no offset", "t": t} for t in unoffset]
+            spanning = segments[
+                ~segments["sample"].isin(with_cnv)
+                & segments["chrom"].isin(list(two_genes))
+                & (segments["targets"] == segments["chrom"].map(two_genes))
+            ]
+            records += [{"part": "t", "setting": "pair, two genes", "t": t} for t in spanning["t"]]
         for sample, first, last, change in cnvs:
             own = segments[segments["sample"] == f"S{sample:02d}"]
             overlap = (np.minimum(own["last"], last) - np.maximum(own["first"], first) + 1).clip(
@@ -253,7 +254,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--replicates", type=int, default=10)
     parser.add_argument("--sizes", type=int, nargs="+", default=[12, 24, 48])
-    parser.add_argument("--taus", type=float, nargs="+", default=[0.0, 0.07])
+    parser.add_argument("--taus", type=float, nargs="+", default=[0.0, 0.07, 0.15])
     args = parser.parse_args()
     logging.getLogger("ifcnv").setLevel(logging.ERROR)
 
@@ -270,26 +271,28 @@ def main() -> None:
             for replicate in range(args.replicates):
                 seed = 100_000 * n + 1000 * round(100 * tau) + replicate
                 run, cnvs = simulate(targets, gene, rho, n, tau, seed)
-                for record in analyse(run, cnvs, gene, part1=replicate == 0 and tau == 0):
+                for record in analyse(run, cnvs, gene, part1=replicate == 0):
                     records.append({"n": n, "tau": tau, **record})
     table = pd.DataFrame(records)
 
-    part1 = table[table["part"] == 1].pivot_table(index="n", columns="alpha", values="realised")
+    part1 = table[table["part"] == 1].pivot_table(
+        index=["n", "tau"], columns="alpha", values="realised"
+    )
     print("Part 1. Fraction of profiles simulated from the fitted model with a breakpoint")
-    print("(4000 profiles; columns: alpha)\n")
+    print("(first replicate, 4000 profiles; columns: alpha)\n")
     print(markdown(part1))
 
     part2 = table[table["part"] == 2].pivot_table(
         index=["n", "tau"], columns="setting", values="breakpoint", aggfunc="mean"
     )[list(SETTINGS)]
-    counts = table[table["part"] == 2].groupby(["n", "tau"])["sample"].nunique()
+    counts = table[(table["part"] == 2) & (table["setting"] == "pair")].groupby(["n", "tau"]).size()
     print(f"\nPart 2a. Samples without CNV with a breakpoint ({args.replicates} replicates)\n")
-    print(markdown(part2.assign(samples=counts * 1.0), digits=3))
+    print(markdown(part2.assign(samples=counts.astype(float)), digits=3))
 
     part_t = table[table["part"] == "t"].pivot_table(
         index=["n", "tau"], columns="setting", values="t", aggfunc="std"
-    )[[*SETTINGS, "pair, no offset"]]
-    print("\nPart 2b. Standard deviation of t, whole one-gene chromosomes without CNV\n")
+    )[[*SETTINGS, "pair, no offset", "pair, two genes"]]
+    print("\nPart 2b. Standard deviation of t, whole chromosomes of samples without CNV\n")
     print(markdown(part_t, digits=2))
 
     part2c = table[table["part"] == "2c"].groupby(["n", "tau"])[["between genes", "inside genes"]]
@@ -309,6 +312,12 @@ def main() -> None:
     part3 = found.add_suffix(": found").join(exact[["pair"]].add_suffix(": exact"))
     print(f"\nPart 3. CNVs found, tau = {min(args.taus)}, all n ({args.replicates} replicates)\n")
     print(markdown(part3.join(abs_t.add_suffix(": median |t|")), digits=2))
+
+    by_tau = table[(table["part"] == 3) & (table["setting"] == "pair")].pivot_table(
+        index=["size", "change"], columns="tau", values="found", aggfunc="mean"
+    )
+    print(f"\nPart 3b. CNVs found by the default (pair), by tau ({args.replicates} replicates)\n")
+    print(markdown(by_tau, digits=2))
 
 
 if __name__ == "__main__":

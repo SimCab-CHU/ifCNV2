@@ -58,9 +58,9 @@ sample, and why it was left out), `log2_depth.tsv` (normalised log2 depths),
 panel of normals, its noise factor and its number of breakpoints), `log2_ratio.tsv` (log2 depths relative
 to the panel of normals), `noise_targets.tsv` (noise of each target),
 `z_score.tsv` (log2 ratios divided by their standard deviation),
-`correlation.tsv` (correlation between the noise of neighbouring targets),
+`correlation.tsv` (correlation between neighbouring targets: of their z-scores, and of the noise within genes),
 `segments.tsv` (runs of consecutive targets that share one log2 ratio, with
-its standard error and t-statistic) and `provenance_call.json`. A count matrix written by ifCNV 0.2 (option `-rm`) has
+its standard error, gene offsets included, and t-statistic) and `provenance_call.json`. A count matrix written by ifCNV 0.2 (option `-rm`) has
 no coordinates: give the BED file it was made from with `-b`.
 
 ## Development

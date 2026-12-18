@@ -234,9 +234,12 @@ class SegmentConfig:
         clip: z-scores are clipped at +-clip when correlations are estimated.
         max_rho: Largest correlation between neighbouring targets.
         block_gap: Targets at least this many bases apart belong to different
-            blocks (roughly, genes), whose offsets are independent.
+            blocks (roughly, genes): each block carries its own offset, and the
+            noise of different blocks is independent.
         min_block_targets: Fewest targets of a block for it to enter the
             estimate of the offset variance.
+        min_within_sd: Smallest share of a target's standard deviation that is
+            left to the noise within its block once the offset is taken out.
     """
 
     alpha: float = 0.05
@@ -249,6 +252,7 @@ class SegmentConfig:
     max_rho: float = 0.98
     block_gap: int = 100_000
     min_block_targets: int = 5
+    min_within_sd: float = 0.5
 
     def __post_init__(self) -> None:
         if not 0 < self.alpha < 1:
@@ -273,3 +277,5 @@ class SegmentConfig:
             raise InputError(f"block_gap must be > 0, got {self.block_gap}")
         if self.min_block_targets < 2:
             raise InputError(f"min_block_targets must be >= 2, got {self.min_block_targets}")
+        if not 0 < self.min_within_sd <= 1:
+            raise InputError(f"min_within_sd must be in (0, 1], got {self.min_within_sd}")

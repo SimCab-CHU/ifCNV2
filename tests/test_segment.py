@@ -19,9 +19,9 @@ from ifcnv.segment import (
     distance_classes,
     effective_targets,
     fit_correlation,
+    fit_offsets,
     neighbour_gaps,
     null_profiles,
-    offset_variance,
     optimal_partition,
     pair_correlations,
     segment_run,
@@ -60,14 +60,70 @@ def test_chain_sums_are_generalised_least_squares():
         assert log_det == pytest.approx(expected)
 
 
-def test_optimal_partition_matches_exhaustive_search():
+def segment_covariance(sigma, rho, blocks, tau2, first, last):
+    """Covariance of a segment cut into parts by blocks, each part with its own
+    offset of variance tau2 when the segment spans several blocks."""
+    rows = np.arange(first, last + 1)
+    cut = np.where(blocks[1:] == blocks[:-1], rho, 0.0)
+    covariance = np.zeros((len(rows), len(rows)))
+    labels = blocks[rows]
+    for label in np.unique(labels):
+        part = np.flatnonzero(labels == label)
+        inner = rows[part]
+        block = markov_covariance(sigma[inner], cut[inner[0] : inner[-1]])
+        if len(np.unique(labels)) > 1:
+            block = block + tau2
+        covariance[np.ix_(part, part)] = block
+    return covariance
+
+
+def test_block_chain_costs_are_generalised_least_squares():
+    rng = np.random.default_rng(12)
+    n = 9
+    sigma = rng.uniform(0.1, 0.4, n)
+    rho = rng.uniform(0, 0.9, n - 1)
+    blocks = np.array([0, 0, 0, 1, 1, 2, 2, 2, 2])
+    tau2 = 0.03
+    x = rng.normal(0, 0.3, (n, 3))
+    chain = Chain(x, sigma, rho, blocks, tau2)
+    for first, last in [(0, 8), (1, 4), (2, 3), (4, 7), (5, 8), (6, 6)]:
+        covariance = segment_covariance(sigma, rho, blocks, tau2, first, last)
+        precision = np.linalg.inv(covariance)
+        ones = np.ones(last - first + 1)
+        spans = len(np.unique(blocks[first : last + 1])) > 1
+        level, variance = chain.level(first, last)
+        for column in range(3):
+            segment = x[first : last + 1, column]
+            d = ones @ precision @ segment / (ones @ precision @ ones)
+            cost = (segment - d) @ precision @ (segment - d)
+            assert chain.costs_ending_at(last)[first, column] == pytest.approx(cost)
+            assert chain.costs_starting_at(first)[last - first, column] == pytest.approx(cost)
+            assert level[column] == pytest.approx(d)
+            # Within one block, the level carries the block's offset.
+            expected = 1 / (ones @ precision @ ones) + (0 if spans else tau2)
+            assert variance[column] == pytest.approx(expected)
+    # Without offsets, a chain cut between blocks is the chain with rho = 0 there.
+    cut = np.where(blocks[1:] == blocks[:-1], rho, 0.0)
+    np.testing.assert_allclose(
+        Chain(x, sigma, rho, blocks, 0.0).costs_ending_at(8),
+        Chain(x, sigma, cut).costs_ending_at(8),
+    )
+
+
+@pytest.mark.parametrize("with_blocks", [False, True])
+def test_optimal_partition_matches_exhaustive_search(with_blocks):
     rng = np.random.default_rng(2)
     n = 8
     sigma = rng.uniform(0.1, 0.4, n)
     rho = rng.uniform(0, 0.9, n - 1)
     x = rng.normal(0, 0.3, (n, 5))
     x[3:6, :2] -= 1
-    chain = Chain(x, sigma, rho)
+    if with_blocks:
+        blocks = np.array([0, 0, 1, 1, 1, 1, 2, 2])
+        x[:2] += 0.2
+        chain = Chain(x, sigma, rho, blocks, 0.04)
+    else:
+        chain = Chain(x, sigma, rho)
     penalty = 6.0
     found = optimal_partition(chain, penalty)
     for column in range(5):
@@ -84,12 +140,15 @@ def test_optimal_partition_matches_exhaustive_search():
     assert found[0] == [(0, 2), (3, 5), (6, 7)]
 
 
-def test_critical_penalty_matches_optimal_partition():
+@pytest.mark.parametrize("tau", [0.0, 0.1])
+def test_critical_penalty_matches_optimal_partition(tau):
     rng = np.random.default_rng(3)
     n = 40
     sigma = rng.uniform(0.15, 0.3, n)
     rho = rng.uniform(0, 0.8, n - 1)
-    chain = Chain(null_profiles(sigma, rho, 1000, rng), sigma, rho)
+    blocks = np.repeat([0, 1, 2, 3], [12, 8, 15, 5]) if tau else None
+    profiles = null_profiles(sigma, rho, 1000, rng, blocks, tau)
+    chain = Chain(profiles, sigma, rho, blocks, tau**2)
     critical = critical_penalties(chain)
     for quantile, tolerance in [(0.7, 0.015), (0.95, 0.003)]:
         penalty = float(np.quantile(critical, quantile))
@@ -101,18 +160,24 @@ def test_critical_penalty_matches_optimal_partition():
         assert (with_breakpoints & (critical <= penalty)).mean() < tolerance
 
 
-def test_calibrated_penalty_controls_false_breakpoints():
+@pytest.mark.parametrize("tau", [0.0, 0.1])
+def test_calibrated_penalty_controls_false_breakpoints(tau):
     chrom = np.repeat(["chr1", "chr2", "chr3"], [60, 30, 90])
+    blocks = np.repeat(np.arange(6), [20, 40, 30, 30, 30, 30])
     rng = np.random.default_rng(4)
     sigma = rng.uniform(0.15, 0.3, len(chrom))
     rho = np.where(chrom[1:] == chrom[:-1], 0.6, 0.0)
     chains = [slice(0, 60), slice(60, 90), slice(90, 180)]
-    penalty = calibrate_penalty(sigma, rho, chains, alpha=0.1, simulations=2000, seed=5)
+    penalty = calibrate_penalty(
+        sigma, rho, chains, alpha=0.1, simulations=2000, seed=5, blocks=blocks, tau2=tau**2
+    )
     fresh = np.random.default_rng(6)
     any_breakpoint = np.zeros(800, dtype=bool)
     for rows in chains:
         r = rho[rows.start : rows.stop - 1]
-        chain = Chain(null_profiles(sigma[rows], r, 800, fresh), sigma[rows], r)
+        b = blocks[rows]
+        profiles = null_profiles(sigma[rows], r, 800, fresh, b, tau)
+        chain = Chain(profiles, sigma[rows], r, b, tau**2)
         any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, penalty)])
     assert 0.06 < any_breakpoint.mean() < 0.14
 
@@ -239,27 +304,28 @@ def test_target_blocks():
     np.testing.assert_array_equal(target_blocks(targets, 100_000), [0, 0, 1, 1, 2, 2])
 
 
-def test_offset_variance_recovers_block_offsets():
+@pytest.mark.parametrize("tau", [0.0, 0.1])
+def test_fit_offsets_recovers_tau_and_rho(tau):
     rng = np.random.default_rng(10)
     n_blocks, per_block, m = 30, 20, 40
     n = n_blocks * per_block
     blocks = np.repeat(np.arange(n_blocks), per_block)
     sigma = np.full(n, 0.2)
     rho = np.where(np.diff(blocks) == 0, 0.5, 0.0)
-    noise = np.vstack(
-        [
-            null_profiles(sigma[b * per_block : (b + 1) * per_block], rho[: per_block - 1], m, rng)
-            for b in range(n_blocks)
-        ]
-    )
-    sd = np.broadcast_to(sigma[:, np.newaxis], (n, m))
-    usable = np.ones(n, dtype=bool)
-    columns = np.arange(m)
-    without = offset_variance(noise, sd, rho, blocks, columns, usable, 5)
-    offsets = rng.normal(0, 0.1, (n_blocks, m))[blocks]
-    with_offsets = offset_variance(noise + offsets, sd, rho, blocks, columns, usable, 5)
-    assert math.sqrt(without) < 0.04
-    assert math.sqrt(with_offsets) == pytest.approx(0.1, rel=0.3)
+    ratio = null_profiles(sigma, rho, m, rng, blocks, tau)
+    sd = np.full((n, m), math.sqrt(0.2**2 + tau**2))
+    # Correlation of the z-scores: the offsets add to that of the noise.
+    shrunk = np.where(np.diff(blocks) == 0, (0.5 * 0.2**2 + tau**2) / sd[0, 0] ** 2, 0.0)
+    tau2, within = fit_offsets(ratio, sd, shrunk, blocks, np.ones(n, dtype=bool), SegmentConfig())
+    assert math.sqrt(tau2) == pytest.approx(tau, abs=0.03)
+    assert np.median(within[np.diff(blocks) == 0]) == pytest.approx(0.5, abs=0.07)
+    assert (within[np.diff(blocks) != 0] == 0).all()
+
+
+def test_within_block_sd_has_a_floor():
+    from ifcnv.segment import within_block_sd
+
+    np.testing.assert_allclose(within_block_sd(np.array([0.5, 0.2]), 0.09, 0.5), [0.4, 0.1])
 
 
 def correlated_run(cnvs, seed=0):
@@ -296,19 +362,39 @@ def test_segment_run_finds_a_deletion():
     assert result.penalty > 0
 
 
-def test_segment_statistics_include_gene_offsets():
-    targets, pon, noise = correlated_run([])
-    ratio = pon.log2_ratio
-    offsets = np.random.default_rng(11).normal(0, 0.15, (6, 24))
-    chrom_index = targets["chrom"].str[3:].astype(int).to_numpy() - 1
-    shifted = ratio + offsets[chrom_index]
-    config = SegmentConfig(simulations=200, block_gap=10_000_000)
-    plain = segment_run(ratio, noise, targets, pon, config)
-    with_offsets = segment_run(shifted, noise, targets, pon, config)
-    assert with_offsets.offset_sd == pytest.approx(0.15, rel=0.4)
-    assert plain.offset_sd < with_offsets.offset_sd
-    whole = with_offsets.segments.groupby("sample").first()
-    assert (whole["se"] > 0.1).all()
+def two_gene_targets() -> pd.DataFrame:
+    """6 chromosomes, each with two genes of 30 targets 1 Mb apart."""
+    chrom, start = [], []
+    for c in range(1, 7):
+        for g in range(2):
+            chrom += [f"chr{c}"] * 30
+            start += list(range(1_000_000 * (g + 1), 1_000_000 * (g + 1) + 30_000, 1000))
+    start = np.asarray(start)
+    return make_targets(chrom, start, start + 120)
+
+
+def test_segment_run_with_gene_offsets():
+    targets = two_gene_targets()
+    genes = np.repeat(np.arange(12), 30)
+    depth = simulate_depth(
+        targets, 40, noise=0.15, correlation=0.6, gene_offset=0.1, genes=genes, seed=3
+    )
+    pon = select_pon(depth, targets)
+    noise = fit_noise(pon.log2_ratio, depth, targets, pon)
+    result = segment_run(pon.log2_ratio, noise, targets, pon, SegmentConfig(simulations=500))
+    np.testing.assert_array_equal(result.blocks, genes)
+    assert result.offset_sd == pytest.approx(0.1, abs=0.03)
+    same = np.diff(genes) == 0
+    assert np.median(result.rho[same]) == pytest.approx(0.6, abs=0.1)
+    assert (result.rho[~same] == 0).all()
+    assert result.correlation.pairs["shrunk"].median() > np.median(result.rho[same])
+    # No CNV: few samples get a breakpoint, and t is calibrated.
+    assert (result.samples["breakpoints"] > 0).mean() <= 0.15
+    whole = result.segments[result.segments["targets"] == 60]
+    assert len(whole) > 0.8 * 6 * 40
+    assert whole["t"].std() == pytest.approx(1, abs=0.25)
+    # A segment over two genes: its variance has the offsets of both.
+    assert (whole["se"] > 0.1 / math.sqrt(2)).all()
 
 
 def test_segment_config_validation():
@@ -325,3 +411,5 @@ def test_segment_config_validation():
         SegmentConfig(max_rho=1.0)
     with pytest.raises(InputError, match="block_gap"):
         SegmentConfig(block_gap=0)
+    with pytest.raises(InputError, match="min_within_sd"):
+        SegmentConfig(min_within_sd=0)
