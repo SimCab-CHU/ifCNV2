@@ -41,7 +41,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | 0. Targets and counts | `targets`, `counts`, `bamcount` | done (section 5) |
 | 1. Quality control and normalisation | `qc`, `normalize` | done (section 6) |
 | 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | done (section 7) |
-| 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | planned |
+| 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | done (section 8) |
 | 4. Segmentation of consecutive targets (CBS family [5, 6]), empirical null | `segment` | planned |
 | 5. Calls and annotation; germline and somatic profiles | `call` | planned |
 | 6. Self-contained HTML report | `report` | planned |
@@ -394,8 +394,8 @@ none), and there is no GC correction (no reference genome). In these real
 data, the PoN members have a median lag-1 autocorrelation of 0.57 and a median
 segment score of 18, against about 0 and 3 to 4.5 for independent noise in
 `tests/test_pon.py`: neighbouring targets are positively correlated. The PoN
-selection compares samples with each other and is not affected, but the noise
-model and the segmentation must allow for this correlation (stage 3).
+selection compares samples with each other and is not affected, but the
+segmentation must allow for this correlation (sections 8 and 9).
 
 ### ifCNV 0.2 options for this stage
 
@@ -404,6 +404,145 @@ model and the segmentation must allow for this correlation (stage 3).
 | two one-dimensional forests, on the 99th and 1st percentiles of each sample's counts divided by its mean count | one forest on three features of the log2 ratios to the PoN, repeated until the PoN is stable |
 | `-cs` (contamination, default `auto`, i.e. a score threshold of 0.5) | `--pon-threshold` (default 0.5) |
 | no seed | `--seed` (default 0) |
+
+## 8. Noise model (stage 3)
+
+`ifcnv call` now continues with the noise model and stops after it. It adds
+`noise_targets.tsv` (the noise of each target), `z_score.tsv` (every log2 ratio
+divided by its standard deviation) and a `noise_factor` column to `pon.tsv`;
+`provenance_call.json` records the prior degrees of freedom and the
+correlation between neighbouring z-scores under `results`.
+
+### Model
+
+Where a sample carries no CNV, the log2 ratio of target t in sample j is taken
+as normal with mean 0 and standard deviation sd_t × k_j: a target term times a
+sample term, the model of limma's array weights [24]. The z-score is the ratio
+divided by sd_t × k_j.
+
+### Target variance
+
+- It is the variance of the PoN members' ratios at the target, each divided by
+  its sample factor. Members are the samples without a detected change, and
+  their ratios already carry the noise of the reference, since each member is
+  compared with the other members.
+- A member's ratio more than 5 robust standard deviations (1.4826 × MAD) from
+  the target's median is left out, as an undetected CNV or a failed amplicon in
+  that member. The MAD of a dozen values varies, so the rule also removes valid
+  values: on normal data, 2.8 % of targets lose one with 12 members, 1.0 % with
+  24 and 0.45 % with 40.
+
+### Moderation by empirical Bayes
+
+- With 13 members, a sample variance has 12 degrees of freedom and a relative
+  standard deviation of √(2/12) = 41 %. Following Smyth [4], s_t² given σ_t²
+  is σ_t² χ²(d) / d and 1/σ_t² has the prior χ²(d0) / (d0 s0²); the
+  posterior mean of σ_t² is (d0 s0² + d s_t²) / (d0 + d), and s_t² / s0²
+  follows F(d, d0).
+- The prior s0² follows the depth of the target, as in limma-trend [18]: a
+  running median of log s_t² along the members' median log2 depth (window: 10 %
+  of the autosomal targets), which gives log s0² plus the median of log F.
+- Smyth estimates d0 from the mean and variance of log s_t² [4]. A few
+  hypervariable targets inflate that variance and so deflate d0, which
+  Phipson *et al.* address by robust estimation [23]. Here d0 is the value for
+  which the MAD of log F(d, d0) equals the MAD of log s_t² around the running
+  median, so that such targets move neither the prior nor d0.
+- Moderation pulls a hypervariable target's variance down, which inflates its
+  z-scores. Phipson *et al.* make the prior less informative for outlying
+  genes [23]; the simpler rule here: a target whose variance exceeds the prior
+  with an upper-tail p-value below 0.05 keeps its own variance. That leaves
+  5 % of ordinary targets unmoderated, always with a larger variance than the
+  moderated one, which is conservative.
+- Targets with a Benjamini-Hochberg [25] q-value below 0.05 for the same test
+  are reported as `hypervariable`. Nothing else depends on this flag.
+- With fewer than 15 autosomal targets, no prior is fitted and each target
+  keeps its own variance, with a warning.
+
+### Sample factors
+
+k_j is the noise of the sample's ratios divided by sd_t, estimated from
+differences between neighbouring targets (as for the PoN, section 7) and
+divided by the median over the PoN members. Target variances and sample
+factors depend on each other; they are estimated in turn, three times,
+starting from factors of 1.
+
+### X and Y
+
+X and Y targets have one row per X dosage group in `noise_targets.tsv`. The
+variance comes from the members of the group, and the prior is read at the
+group's depth: the X targets of the `low` group get the prior of a target with
+half the depth.
+
+### Simulations
+
+`benchmarks/noise_simulation.py` simulates runs of Poisson counts over 600
+targets whose extra-Poisson noise differs from target to target; 5 % of the
+targets are hypervariable (three times the noise) and 3 % fail in a random
+quarter of the samples (dropout). Standard deviation of the z-scores, over 10
+replicates (no sample carries a CNV):
+
+| n | Targets | All moderated | Default |
+|---|---|---|---|
+| 12 | ordinary | 0.959 | 0.950 |
+| 12 | hypervariable | 1.311 | 1.111 |
+| 24 | ordinary | 0.987 | 0.983 |
+| 24 | hypervariable | 1.173 | 1.024 |
+| 48 | ordinary | 0.993 | 0.989 |
+| 48 | hypervariable | 1.095 | 1.001 |
+
+### Target quality control: no Isolation Forest
+
+Version 2 was to flag unreliable targets with an Isolation Forest over target
+features. The benchmark scores targets on three features of the PoN members
+(log variance over prior, fraction of members trimmed, depth), each clipped
+from below at its 75th percentile as for the PoN. Fraction of targets flagged,
+over 10 replicates, in runs without bad targets and, for the bad targets, in
+their twins:
+
+| n | Targets | Forest > 0.5 | Forest > 0.6 | Forest > 0.65 | q < 0.05 | p < 0.05 (own variance) |
+|---|---|---|---|---|---|---|
+| 12 | ordinary, run without bad targets | 0.150 | 0.060 | 0.028 | 0.000 | 0.045 |
+| 12 | hypervariable | 0.657 | 0.260 | 0.121 | 0.100 | 0.655 |
+| 12 | dropout | 0.830 | 0.569 | 0.400 | 0.146 | 0.637 |
+| 24 | ordinary, run without bad targets | 0.138 | 0.056 | 0.032 | 0.000 | 0.058 |
+| 24 | hypervariable | 0.823 | 0.288 | 0.145 | 0.185 | 0.846 |
+| 24 | dropout | 0.971 | 0.735 | 0.560 | 0.247 | 0.629 |
+| 48 | ordinary, run without bad targets | 0.147 | 0.051 | 0.025 | 0.000 | 0.047 |
+| 48 | hypervariable | 0.807 | 0.283 | 0.126 | 0.516 | 0.937 |
+| 48 | dropout | 1.000 | 0.794 | 0.604 | 0.564 | 0.756 |
+
+The forest's scores are relative to the run: some targets are always in its
+tail. At the 0.5 threshold used for the PoN, it flags 14 to 15 % of the targets
+of a run without bad targets; at 0.65, still 2.5 to 3 %, while catching only
+12 to 15 % of hypervariable targets. Leaving a sample out of the PoN costs
+little (section 7), but a flagged target would leave the analysis, and the
+exons it covers with it. In this version, no target is removed at this stage:
+the noise model protects itself from hypervariable targets (own variance),
+and reports them (q < 0.05). Recurrent single-target events, the signature of
+dropouts, are left to the calling stage.
+
+### Example run of ifCNV 0.2
+
+- The prior has 5.7 degrees of freedom; 10 of 387 targets keep their own
+  variance and none is hypervariable. Median standard deviations: 0.24 (raw),
+  0.23 (prior), 0.24 (used); the prior goes from 0.18 to 0.34 along depth.
+- 8 targets have a trimmed member: KIT M4, two amplicons of KIT exon 17, BRCA2
+  exon 3, and two amplicons each of NF1 exons 15 and 43.
+- Sample factors: 0.66 to 1.52 for 19 samples; 3.25 for P22D01234, 6.58 and
+  6.69 for the shallow X22D00867 and X22D00876, whose z-scores are divided
+  accordingly.
+- The z-scores of the PoN members have a standard deviation of 0.989, but those
+  of neighbouring targets correlate at 0.64. Under such a correlation, a sum
+  of z over a run of targets varies much more than its length suggests: the
+  segmentation (stage 4) must take it into account.
+
+### ifCNV 0.2 options for this stage
+
+ifCNV 0.2 has no noise model. In each aberrant sample, a one-dimensional
+Isolation Forest over the log2 ratios of its targets (relative to the mean of
+the normal samples), with a contamination parameter (`-ct`, default 0.05),
+flags targets, and a localisation score (`-sT`) summarises them per region.
+Version 2 replaces both with z-scores and the segmentation of the next stage.
 
 ## References
 
@@ -455,3 +594,13 @@ model and the segmentation must allow for this correlation (stage 3).
 22. scikit-learn documentation, `sklearn.ensemble.IsolationForest`
     (`score_samples`, `contamination`, `offset_`).
     <https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.IsolationForest.html>
+23. Phipson B, Lee S, Majewski IJ, Alexander WS, Smyth GK. Robust hyperparameter
+    estimation protects against hypervariable genes and improves power to detect
+    differential expression. *Ann Appl Stat* 2016;10:946-963.
+    [doi:10.1214/16-AOAS920](https://doi.org/10.1214/16-AOAS920)
+24. Ritchie ME, Diyagama D, Neilson J *et al.* Empirical array quality weights in
+    the analysis of microarray data. *BMC Bioinformatics* 2006;7:261.
+    [doi:10.1186/1471-2105-7-261](https://doi.org/10.1186/1471-2105-7-261)
+25. Benjamini Y, Hochberg Y. Controlling the false discovery rate: a practical and
+    powerful approach to multiple testing. *J R Stat Soc B* 1995;57:289-300.
+    [doi:10.1111/j.2517-6161.1995.tb02031.x](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x)

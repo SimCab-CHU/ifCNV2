@@ -9,7 +9,14 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ifcnv import __version__
-from ifcnv.config import CountConfig, NormalizeConfig, PonConfig, QCConfig, TargetConfig
+from ifcnv.config import (
+    CountConfig,
+    NoiseConfig,
+    NormalizeConfig,
+    PonConfig,
+    QCConfig,
+    TargetConfig,
+)
 from ifcnv.errors import InputError
 from ifcnv.provenance import build_record, describe_file, write_record
 
@@ -190,11 +197,11 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
     qc_defaults = QCConfig()
     parser = commands.add_parser(
         "call",
-        help="analyse a count matrix (this version: up to the panel of normals)",
+        help="analyse a count matrix (this version: up to the noise model)",
         description=(
             "Analyse the count matrix of one run. This development version stops after "
-            "the panel of normals: it writes qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, "
-            "pon.tsv, log2_ratio.tsv and provenance_call.json."
+            "the noise model: it writes qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, "
+            "pon.tsv, log2_ratio.tsv, noise_targets.tsv, z_score.tsv and provenance_call.json."
         ),
     )
     parser.add_argument(
@@ -292,8 +299,11 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
 
 
 def run_call(args: argparse.Namespace) -> int:
-    """``ifcnv call``: count matrix to log2 ratios against the panel of normals."""
+    """``ifcnv call``: count matrix to z-scores against the panel of normals."""
+    import pandas as pd
+
     from ifcnv.counts import read_counts, write_matrix
+    from ifcnv.noise import fit_noise
     from ifcnv.normalize import normalize
     from ifcnv.pon import select_pon
     from ifcnv.qc import run_qc
@@ -308,6 +318,7 @@ def run_call(args: argparse.Namespace) -> int:
     )
     normalize_config = NormalizeConfig(gc_correction=args.gc_correction)
     pon_config = PonConfig(seed=args.seed, threshold=args.pon_threshold)
+    noise_config = NoiseConfig()
 
     bed = None if args.bed is None else read_bed(args.bed, target_config)
     run = read_counts(args.counts, targets=bed, config=target_config)
@@ -320,6 +331,7 @@ def run_call(args: argparse.Namespace) -> int:
     kept = run.subset(qc.kept_targets, qc.kept_samples)
     normalized = normalize(kept, normalize_config)
     pon = select_pon(normalized.log2_depth, kept.targets, pon_config)
+    noise = fit_noise(pon.log2_ratio, normalized.log2_depth, kept.targets, pon, noise_config)
 
     output = _output_directory(args.output)
     qc_targets = qc.targets
@@ -332,8 +344,14 @@ def run_call(args: argparse.Namespace) -> int:
     write_matrix(
         kept.targets, normalized.log2_depth, output / "log2_depth.tsv", float_format="%.4f"
     )
-    pon.samples.to_csv(output / "pon.tsv", sep="\t", float_format="%.4f")
+    pon.samples.join(noise.factors).to_csv(output / "pon.tsv", sep="\t", float_format="%.4f")
     write_matrix(kept.targets, pon.log2_ratio, output / "log2_ratio.tsv", float_format="%.4f")
+    located = kept.targets.iloc[noise.targets["target"]][["chrom", "start", "end", "name"]]
+    noise_targets = pd.concat(
+        [located.reset_index(drop=True), noise.targets.drop(columns="target")], axis=1
+    )
+    noise_targets.to_csv(output / "noise_targets.tsv", sep="\t", index=False, float_format="%.4g")
+    write_matrix(kept.targets, noise.z, output / "z_score.tsv", float_format="%.3f")
 
     inputs = {
         "counts": describe_file(args.counts, checksum=True),
@@ -345,12 +363,18 @@ def run_call(args: argparse.Namespace) -> int:
         "qc": qc_config,
         "normalize": normalize_config,
         "pon": pon_config,
+        "noise": noise_config,
     }
-    record = build_record("call", args.argv, parameters=parameters, inputs=inputs)
+    results = {
+        "pon_members": len(pon.members),
+        "pon_passes": pon.passes,
+        "noise_prior_df": noise.prior_df,
+        "noise_autocorrelation": round(noise.autocorrelation, 4),
+    }
+    record = build_record("call", args.argv, parameters=parameters, inputs=inputs, results=results)
     write_record(record, output / "provenance_call.json")
     log.warning(
-        "ifcnv %s stops after the panel of normals: the noise model, segmentation and "
-        "calls are not implemented yet",
+        "ifcnv %s stops after the noise model: segmentation and calls are not implemented yet",
         __version__,
     )
     return 0

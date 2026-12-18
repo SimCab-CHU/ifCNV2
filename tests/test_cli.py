@@ -102,4 +102,15 @@ def test_call_command(tmp_path, toy_bed):
         "max_iterations": 3,
         "max_segment_length": 50,
     }
+    assert record["parameters"]["noise"]["trim"] == 5.0
+    assert record["results"]["pon_members"] == pon["in_pon"].sum()
+    assert record["results"]["noise_prior_df"] == 0  # 5 targets: too few to moderate
     assert "scikit-learn" in record["dependencies"]
+    assert pon["noise_factor"].gt(0).all()
+    noise = pd.read_csv(output / "noise_targets.tsv", sep="\t")
+    assert noise.columns.tolist()[:5] == ["chrom", "start", "end", "name", "group"]
+    assert len(noise) == 5
+    assert noise["sd"].gt(0).all()
+    z = pd.read_csv(output / "z_score.tsv", sep="\t")
+    assert z.columns.tolist() == depth.columns.tolist()
+    assert np.isfinite(z[["S0", "S1", "S2", "S3", "S4"]].to_numpy()).all()

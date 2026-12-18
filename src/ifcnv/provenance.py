@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import platform
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ from typing import Any
 
 from ifcnv import __version__
 
-DEPENDENCIES = ("numpy", "pandas", "pysam", "scikit-learn")
+DEPENDENCIES = ("numpy", "pandas", "pysam", "scikit-learn", "scipy")
 
 
 def sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
@@ -49,6 +50,8 @@ def _package_version(package: str) -> str | None:
 def _as_json_value(value: Any) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return dataclasses.asdict(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # JSON has no infinity or NaN
     return value
 
 
@@ -58,6 +61,7 @@ def build_record(
     *,
     parameters: Mapping[str, Any] | None = None,
     inputs: Mapping[str, Any] | None = None,
+    results: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the provenance record of one command.
 
@@ -66,6 +70,7 @@ def build_record(
         argv: Command-line arguments, as given.
         parameters: Parameter objects (dataclasses are converted to dicts).
         inputs: Descriptions of the input files (see :func:`describe_file`).
+        results: Summary values estimated from the data (numbers or strings).
     """
     return {
         "tool": "ifcnv",
@@ -78,6 +83,7 @@ def build_record(
         "dependencies": {name: _package_version(name) for name in DEPENDENCIES},
         "parameters": {key: _as_json_value(val) for key, val in (parameters or {}).items()},
         "inputs": dict(inputs or {}),
+        "results": {key: _as_json_value(val) for key, val in (results or {}).items()},
     }
 
 

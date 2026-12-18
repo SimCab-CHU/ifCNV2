@@ -40,6 +40,7 @@ def simulate_depth(
     *,
     noise: float = 0.15,
     noise_by_sample: Mapping[int, float] | None = None,
+    target_scale: Sequence[float] | np.ndarray | None = None,
     cnvs: Sequence[Cnv] = (),
     x_copies: Sequence[int] | None = None,
     seed: int = 0,
@@ -51,6 +52,7 @@ def simulate_depth(
         n_samples: Samples, named S00, S01...
         noise: Standard deviation of the noise.
         noise_by_sample: Other standard deviations, by sample index.
+        target_scale: Factor of the noise of each target (1 by default).
         cnvs: Changes added to some samples.
         x_copies: Number of X copies of each sample (2 by default).
         seed: Seed of the random generator.
@@ -59,8 +61,10 @@ def simulate_depth(
     sigma = np.full(n_samples, noise)
     for sample, value in (noise_by_sample or {}).items():
         sigma[sample] = value
+    scale = np.ones(len(targets)) if target_scale is None else np.asarray(target_scale, float)
     effect = rng.normal(8, 1, len(targets))
-    depth = effect[:, np.newaxis] + rng.normal(0, 1, (len(targets), n_samples)) * sigma
+    noise_values = rng.normal(0, 1, (len(targets), n_samples)) * sigma * scale[:, np.newaxis]
+    depth = effect[:, np.newaxis] + noise_values
     chrom = targets["chrom"].to_numpy()
     for cnv in cnvs:
         rows = np.flatnonzero(chrom == cnv.chrom)[cnv.first : cnv.first + cnv.n_targets]

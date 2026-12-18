@@ -19,6 +19,7 @@ import pandas as pd
 from ifcnv.config import NormalizeConfig
 from ifcnv.counts import RunCounts
 from ifcnv.errors import InputError
+from ifcnv.smoothing import running_median, window_size
 from ifcnv.targets import is_mitochondrial, is_sex_chromosome
 
 log = logging.getLogger(__name__)
@@ -119,26 +120,14 @@ def gc_trend(
             "GC correction skipped: %d targets with a GC content, %d needed", n_used, min_window
         )
         return None
-    size = min(n_used, max(min_window, round(window * n_used)))
-    order = np.argsort(gc_values[used], kind="stable")
-    gc_sorted = gc_values[used][order]
-    levels, level_of = np.unique(gc_sorted, return_inverse=True)
-
+    size = window_size(n_used, window, min_window)
     values = depth.to_numpy(dtype=float)
     residuals = values - np.median(values, axis=1, keepdims=True)
     trend = np.zeros_like(values)
     for j in range(values.shape[1]):
-        smooth = (
-            pd.Series(residuals[used, j][order])
-            .rolling(size, center=True, min_periods=1)
-            .median()
-            .to_numpy()
-        )
-        # Targets with the same GC content get the mean of their smoothed values.
-        per_level = np.bincount(level_of, weights=smooth) / np.bincount(level_of)
-        curve = np.interp(gc_values[has_gc], levels, per_level)
-        centre = np.median(per_level[level_of])
-        trend[has_gc, j] = curve - centre
+        levels, curve = running_median(gc_values[used], residuals[used, j], size)
+        centre = np.median(np.interp(gc_values[used], levels, curve))
+        trend[has_gc, j] = np.interp(gc_values[has_gc], levels, curve) - centre
     return pd.DataFrame(trend, index=depth.index, columns=depth.columns)
 
 

@@ -166,3 +166,45 @@ class PonConfig:
             raise InputError(f"max_iterations must be >= 1, got {self.max_iterations}")
         if self.max_segment_length < 1:
             raise InputError(f"max_segment_length must be >= 1, got {self.max_segment_length}")
+
+
+@dataclass(frozen=True)
+class NoiseConfig:
+    """How the noise of each log2 ratio is estimated.
+
+    Attributes:
+        trim: A PoN member's ratio more than this many robust standard
+            deviations from the target's median is left out of the target's
+            variance (an undetected CNV, or a failed amplicon, in that member).
+        own_variance_p: A target whose variance exceeds the prior with an
+            upper-tail p-value below this keeps its own variance instead of
+            being moderated towards the prior; 0 moderates every target.
+        hypervariable_q: Targets whose Benjamini-Hochberg q-value, for the same
+            test, is below this are reported as hypervariable.
+        trend_window: Width of the running median of the log variance along
+            depth, as a fraction of the autosomal targets.
+        trend_min_window: Narrowest window, in targets; with fewer autosomal
+            targets, variances are not moderated.
+        iterations: Alternations between target variances and sample factors.
+    """
+
+    trim: float = 5.0
+    own_variance_p: float = 0.05
+    hypervariable_q: float = 0.05
+    trend_window: float = 0.1
+    trend_min_window: int = 15
+    iterations: int = 3
+
+    def __post_init__(self) -> None:
+        if self.trim <= 0:
+            raise InputError(f"trim must be > 0, got {self.trim}")
+        if not 0 <= self.own_variance_p < 1:
+            raise InputError(f"own_variance_p must be in [0, 1), got {self.own_variance_p}")
+        if not 0 < self.hypervariable_q < 1:
+            raise InputError(f"hypervariable_q must be in (0, 1), got {self.hypervariable_q}")
+        if not 0 < self.trend_window <= 1:
+            raise InputError(f"trend_window must be in (0, 1], got {self.trend_window}")
+        if self.trend_min_window < 3:
+            raise InputError(f"trend_min_window must be >= 3, got {self.trend_min_window}")
+        if self.iterations < 1:
+            raise InputError(f"iterations must be >= 1, got {self.iterations}")

@@ -148,7 +148,7 @@ def segment_scores(z: np.ndarray, chrom: np.ndarray, max_length: int = 50) -> np
     return best
 
 
-def _paired_correlation(before: np.ndarray, after: np.ndarray) -> np.ndarray:
+def paired_correlation(before: np.ndarray, after: np.ndarray) -> np.ndarray:
     """Pearson correlation of each column of ``before`` with the same column of
     ``after``; 0 when there are fewer than 3 pairs or a column is constant."""
     result = np.zeros(before.shape[1])
@@ -193,7 +193,7 @@ def sample_features(ratio: np.ndarray, chrom: np.ndarray, max_length: int = 50) 
         {
             "noise": noise,
             "segment_score": segment_scores(z, chrom, max_length),
-            "autocorrelation": _paired_correlation(z[:-1][adjacent], z[1:][adjacent]),
+            "autocorrelation": paired_correlation(z[:-1][adjacent], z[1:][adjacent]),
         },
         columns=list(FEATURES),
     )
@@ -255,31 +255,62 @@ def x_dosage_groups(depth: pd.DataFrame, targets: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+@dataclass(frozen=True)
+class Comparison:
+    """Targets compared with the same reference samples.
+
+    Attributes:
+        rows: Positions of the targets.
+        columns: Positions of the samples compared.
+        reference: Mask over ``columns``: the samples whose median is the
+            reference (each of them is compared with the others only).
+        group: ``all`` for targets outside X and Y, otherwise the X dosage group.
+    """
+
+    rows: np.ndarray
+    columns: np.ndarray
+    reference: np.ndarray
+    group: str
+
+
+def comparisons(targets: pd.DataFrame, in_pon: np.ndarray, groups: np.ndarray) -> list[Comparison]:
+    """How targets and samples are compared.
+
+    Targets outside X and Y are compared with all PoN members. X and Y targets
+    are compared within each X dosage group: with the group's PoN members or,
+    when it has fewer than two of them, with every sample of the group.
+    """
+    in_pon = np.asarray(in_pon, dtype=bool)
+    groups = np.asarray(groups)
+    sex = targets["chrom"].map(is_sex_chromosome).to_numpy(dtype=bool)
+    result = []
+    if (~sex).any():
+        result.append(Comparison(np.flatnonzero(~sex), np.arange(len(in_pon)), in_pon, "all"))
+    if sex.any():
+        for group in pd.unique(groups):
+            columns = np.flatnonzero(groups == group)
+            reference = in_pon[columns]
+            if reference.sum() < 2:
+                reference = np.ones(len(columns), dtype=bool)
+            result.append(Comparison(np.flatnonzero(sex), columns, reference, str(group)))
+    return result
+
+
 def log2_ratios(
     depth: pd.DataFrame, targets: pd.DataFrame, in_pon: np.ndarray, groups: np.ndarray
 ) -> pd.DataFrame:
     """log2 depth minus the PoN reference of each target and sample.
 
-    Targets outside X and Y are compared with all PoN members; X and Y targets
-    with the PoN members of the same X dosage group or, when the group has
-    fewer than two of them, with every sample of the group. Members are
-    compared with the other members only.
+    See :func:`comparisons` for the reference of each target and sample.
+    Members of the reference are compared with the other members only.
     """
     values = depth.to_numpy(dtype=float)
     ratio = np.full(values.shape, np.nan)
+    for comparison in comparisons(targets, in_pon, groups):
+        block = np.ix_(comparison.rows, comparison.columns)
+        ratio[block] = values[block] - leave_one_out_median(values[block], comparison.reference)
     sex = targets["chrom"].map(is_sex_chromosome).to_numpy(dtype=bool)
-    in_pon = np.asarray(in_pon, dtype=bool)
-    if (~sex).any():
-        ratio[~sex] = values[~sex] - leave_one_out_median(values[~sex], in_pon)
     if sex.any():
-        groups = np.asarray(groups)
-        for group in pd.unique(groups):
-            columns = np.flatnonzero(groups == group)
-            members = in_pon[columns]
-            if members.sum() < 2:
-                members = np.ones(len(columns), dtype=bool)
-            block = np.ix_(sex, columns)
-            ratio[block] = values[block] - leave_one_out_median(values[block], members)
         alone = depth.columns[np.isnan(ratio[sex]).all(axis=0)].tolist()
         if alone:
             log.warning(
