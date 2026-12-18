@@ -12,7 +12,7 @@ from bamfactory import write_fasta
 from ifcnv import __version__
 from ifcnv.cli import main
 from ifcnv.counts import RunCounts, write_counts
-from ifcnv.segment import SEGMENT_COLUMNS
+from ifcnv.segment import BLOCK_COLUMNS, SEGMENT_COLUMNS
 from ifcnv.targets import read_bed
 
 
@@ -127,4 +127,9 @@ def test_call_command(tmp_path, toy_bed):
     assert record["parameters"]["segment"]["alpha"] == 0.05
     assert record["results"]["breakpoint_penalty"] >= 0
     assert record["results"]["neighbour_correlation"][0]["distance"] == "all"
+    offsets = pd.read_csv(output / "offsets.tsv", sep="\t")
+    assert offsets.columns.tolist() == list(BLOCK_COLUMNS)
+    assert offsets["first_target"].tolist() == ["GENE1_T1", "GENE4_T5"]
+    assert offsets["targets"].sum() == 5
+    assert record["results"]["offset_factor_outside_pon"] >= 1
     assert 0 <= record["results"]["pon_members_with_breakpoints"] <= pon["in_pon"].sum()

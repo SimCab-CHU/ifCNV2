@@ -11,17 +11,23 @@ to 2, and extra-Poisson noise of standard deviation 0.12 x LogNormal(0, 0.3)
     neighbouring exons       rho = 0.3
     neighbouring genes       rho = 0
 
-Each gene of each sample also carries an offset of standard deviation tau
-(log2). Half of the samples carry one CNV each, inside a gene, of 1, 2, 5 or
-20 targets, alternately a loss (log2 -1) and a gain (log2 0.58), with at
-least two targets of the gene on each side.
+Each gene of each sample also carries an offset (log2), of standard
+deviation tau_g = tau x exp(spread x Z_g - spread^2) for gene g (Z_g standard
+normal; the mean of tau_g^2 is tau^2): a scenario ``tau:spread`` with spread 0
+gives every gene the same tau. Half of the samples carry one CNV each, inside
+a gene, of 1, 2, 5 or 20 targets, alternately a loss (log2 -1) and a gain
+(log2 0.58), with at least two targets of the gene on each side.
 
 Every run goes through ``normalize`` (no GC correction), ``select_pon``,
-``fit_noise`` and ``segment_run`` with four settings:
+``fit_noise`` and ``segment_run`` with six settings:
 
     independent   rho = 0 everywhere (max_rho = 0), alpha = 0.05
     class         one rho per distance class (no per-pair estimate), alpha = 0.05
-    pair          the default: per-pair rho shrunk to its class, alpha = 0.05
+    pair          the default: per-pair rho shrunk to its class, offset variance
+                  of each gene moderated by empirical Bayes; alpha = 0.05
+    common tau    the default with one offset variance for all genes
+    selection     the default with a factor of the offset variances outside
+                  the PoN (``selection_correction``)
     pair 0.01     the default with alpha = 0.01
 
 Part 1 checks the calibration of the penalty itself: on profiles simulated
@@ -35,7 +41,9 @@ whole one-gene chromosome (1 if t is calibrated; ``pair, no offset`` is the
 default without the gene offset in the standard error) and, for the default,
 over the segments that span a whole two-gene chromosome (``pair, two
 genes``), and the number of breakpoints at a boundary between two genes and
-inside genes.
+inside genes. Part 2d compares the offset standard deviation of each gene in
+the PoN members with the true tau_g: the mean and the standard deviation,
+over genes and runs, of log(estimate / tau_g).
 
 Part 3 gives, for each CNV size and sign, in runs without gene offsets
 (the first tau), the fraction found (a segment with a reciprocal overlap of at
@@ -75,6 +83,8 @@ SETTINGS = {
     "independent": SegmentConfig(max_rho=0.0),
     "class": SegmentConfig(min_pair_members=1_000_000),
     "pair": SegmentConfig(),
+    "common tau": SegmentConfig(offset_prior_df=math.inf),
+    "selection": SegmentConfig(selection_correction=True),
     "pair 0.01": SegmentConfig(alpha=0.01),
 }
 
@@ -121,6 +131,12 @@ def place_cnvs(
     return cnvs
 
 
+def gene_taus(n_genes: int, tau: float, spread: float, seed: int) -> np.ndarray:
+    """Offset standard deviation of each gene: tau x exp(spread x Z - spread^2)."""
+    z = np.random.default_rng(seed + 1).standard_normal(n_genes)
+    return tau * np.exp(spread * z - spread**2)
+
+
 def simulate(
     targets: pd.DataFrame,
     gene: np.ndarray,
@@ -128,6 +144,7 @@ def simulate(
     n: int,
     tau: float,
     seed: int,
+    spread: float = 0.0,
 ) -> tuple[RunCounts, list[tuple[int, int, int, float]]]:
     rng = np.random.default_rng(seed)
     n_targets = len(targets)
@@ -137,7 +154,9 @@ def simulate(
     unit = rng.standard_normal((n_targets, n))
     for t in range(1, n_targets):
         unit[t] = rho[t - 1] * unit[t - 1] + math.sqrt(1 - rho[t - 1] ** 2) * unit[t]
-    log2 = unit * extra_sd[:, None] + tau * rng.standard_normal((gene.max() + 1, n))[gene]
+    taus = gene_taus(gene.max() + 1, tau, spread, seed)
+    offsets = taus[:, None] * rng.standard_normal((gene.max() + 1, n))
+    log2 = unit * extra_sd[:, None] + offsets[gene]
     cnvs = place_cnvs(gene, n, rng)
     for sample, first, last, change in cnvs:
         log2[first : last + 1, sample] += change
@@ -149,18 +168,18 @@ def simulate(
 def realised_alpha(result, targets: pd.DataFrame, profiles: int, seed: int) -> float:
     """Fraction of profiles simulated from the fitted model (a typical sample)
     that get a breakpoint with the penalty of the run."""
-    sigma, rho, blocks, tau = result.typical_sd, result.rho, result.blocks, result.offset_sd
+    sigma, rho, blocks, tau2 = result.typical_sd, result.rho, result.blocks, result.tau2
     rng = np.random.default_rng(seed)
     any_breakpoint = np.zeros(profiles, dtype=bool)
     for rows in chromosome_blocks(targets["chrom"].to_numpy()):
         r, b = rho[rows.start : rows.stop - 1], blocks[rows]
-        x = null_profiles(sigma[rows], r, profiles, rng, b, tau)
-        chain = Chain(x, sigma[rows], r, b, tau**2)
+        x = null_profiles(sigma[rows], r, profiles, rng, b, np.sqrt(tau2[rows]))
+        chain = Chain(x, sigma[rows], r, b, tau2[rows])
         any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, result.penalty)])
     return float(any_breakpoint.mean())
 
 
-def analyse(run: RunCounts, cnvs, gene: np.ndarray, part1: bool) -> list[dict]:
+def analyse(run: RunCounts, cnvs, gene: np.ndarray, taus: np.ndarray, part1: bool) -> list[dict]:
     targets = run.targets
     normalized = normalize(run, NormalizeConfig(gc_correction=False))
     pon = select_pon(normalized.log2_depth, targets)
@@ -171,9 +190,17 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, part1: bool) -> list[dict]:
     one_gene = {c: int((chrom == c).sum()) for c, k in genes_of.items() if k == 1}
     two_genes = {c: int((chrom == c).sum()) for c, k in genes_of.items() if k == 2}
     with_cnv = {f"S{sample:02d}" for sample, *_ in cnvs}
+    members = set(pon.samples.index[pon.samples["in_pon"]])
     records = []
     for setting, config in SETTINGS.items():
         result = segment_run(pon.log2_ratio, noise, targets, pon, config)
+        if setting in ("pair", "common tau"):
+            first = position[result.offsets["first_target"]].to_numpy()
+            records += [
+                {"part": "2d", "setting": setting, "log ratio": math.log(est / true)}
+                for est, true in zip(result.offsets["tau"], taus[gene[first]], strict=True)
+                if true > 0 and est > 0
+            ]
         if part1 and setting in ("pair", "pair 0.01"):
             records.append(
                 {
@@ -210,7 +237,9 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, part1: bool) -> list[dict]:
         ]
         records += [{"part": "t", "setting": setting, "t": t} for t in whole["t"]]
         if setting == "pair":
-            unoffset = whole["log2_ratio"] / np.sqrt(whole["se"] ** 2 - result.offset_sd**2)
+            first = position[whole["first_target"]].to_numpy()
+            factor = np.where(whole["sample"].isin(members), 1.0, result.selection)
+            unoffset = whole["log2_ratio"] / np.sqrt(whole["se"] ** 2 - result.tau2[first] * factor)
             records += [{"part": "t", "setting": "pair, no offset", "t": t} for t in unoffset]
             spanning = segments[
                 ~segments["sample"].isin(with_cnv)
@@ -254,8 +283,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--replicates", type=int, default=10)
     parser.add_argument("--sizes", type=int, nargs="+", default=[12, 24, 48])
-    parser.add_argument("--taus", type=float, nargs="+", default=[0.0, 0.07, 0.15])
+    parser.add_argument(
+        "--scenarios",
+        nargs="+",
+        default=["0:0", "0.07:0", "0.15:0", "0.15:0.5"],
+        help="offset scenarios tau:spread",
+    )
     args = parser.parse_args()
+    scenarios = [tuple(map(float, item.split(":"))) for item in args.scenarios]
     logging.getLogger("ifcnv").setLevel(logging.ERROR)
 
     targets, gene, rho = make_panel()
@@ -267,39 +302,47 @@ def main() -> None:
     )
     records = []
     for n in args.sizes:
-        for tau in args.taus:
+        for tau, spread in scenarios:
             for replicate in range(args.replicates):
-                seed = 100_000 * n + 1000 * round(100 * tau) + replicate
-                run, cnvs = simulate(targets, gene, rho, n, tau, seed)
-                for record in analyse(run, cnvs, gene, part1=replicate == 0):
-                    records.append({"n": n, "tau": tau, **record})
+                seed = 100_000 * n + 1000 * round(100 * tau) + 100 * round(10 * spread) + replicate
+                run, cnvs = simulate(targets, gene, rho, n, tau, seed, spread)
+                taus = gene_taus(gene.max() + 1, tau, spread, seed)
+                for record in analyse(run, cnvs, gene, taus, part1=replicate == 0):
+                    records.append({"n": n, "tau": tau, "spread": spread, **record})
     table = pd.DataFrame(records)
+    index = ["n", "tau", "spread"]
 
-    part1 = table[table["part"] == 1].pivot_table(
-        index=["n", "tau"], columns="alpha", values="realised"
-    )
+    part1 = table[table["part"] == 1].pivot_table(index=index, columns="alpha", values="realised")
     print("Part 1. Fraction of profiles simulated from the fitted model with a breakpoint")
     print("(first replicate, 4000 profiles; columns: alpha)\n")
     print(markdown(part1))
 
     part2 = table[table["part"] == 2].pivot_table(
-        index=["n", "tau"], columns="setting", values="breakpoint", aggfunc="mean"
+        index=index, columns="setting", values="breakpoint", aggfunc="mean"
     )[list(SETTINGS)]
-    counts = table[(table["part"] == 2) & (table["setting"] == "pair")].groupby(["n", "tau"]).size()
+    counts = table[(table["part"] == 2) & (table["setting"] == "pair")].groupby(index).size()
     print(f"\nPart 2a. Samples without CNV with a breakpoint ({args.replicates} replicates)\n")
     print(markdown(part2.assign(samples=counts.astype(float)), digits=3))
 
     part_t = table[table["part"] == "t"].pivot_table(
-        index=["n", "tau"], columns="setting", values="t", aggfunc="std"
+        index=index, columns="setting", values="t", aggfunc="std"
     )[[*SETTINGS, "pair, no offset", "pair, two genes"]]
     print("\nPart 2b. Standard deviation of t, whole chromosomes of samples without CNV\n")
     print(markdown(part_t, digits=2))
 
-    part2c = table[table["part"] == "2c"].groupby(["n", "tau"])[["between genes", "inside genes"]]
+    part2c = table[table["part"] == "2c"].groupby(index)[["between genes", "inside genes"]]
     print("\nPart 2c. Breakpoints in samples without CNV (pair, alpha = 0.05), all replicates\n")
     print(markdown(part2c.sum().astype(float), digits=0))
 
-    hits = table[(table["part"] == 3) & (table["tau"] == min(args.taus))]
+    part2d = table[table["part"] == "2d"].pivot_table(
+        index=index, columns="setting", values="log ratio", aggfunc=["mean", "std"]
+    )
+    part2d.columns = [f"{setting}: {stat}" for stat, setting in part2d.columns]
+    print("\nPart 2d. log(estimated / true) offset standard deviation of each gene\n")
+    print(markdown(part2d, digits=3))
+
+    tau0, spread0 = scenarios[0]
+    hits = table[(table["part"] == 3) & (table["tau"] == tau0) & (table["spread"] == spread0)]
     found = hits.pivot_table(
         index=["size", "change"], columns="setting", values="found", aggfunc="mean"
     )[list(SETTINGS)]
@@ -310,13 +353,16 @@ def main() -> None:
         index=["size", "change"], columns="setting", values="abs t", aggfunc="median"
     )[["pair"]]
     part3 = found.add_suffix(": found").join(exact[["pair"]].add_suffix(": exact"))
-    print(f"\nPart 3. CNVs found, tau = {min(args.taus)}, all n ({args.replicates} replicates)\n")
+    print(f"\nPart 3. CNVs found, scenario {tau0}:{spread0}, all n", end="")
+    print(f" ({args.replicates} replicates)\n")
     print(markdown(part3.join(abs_t.add_suffix(": median |t|")), digits=2))
 
     by_tau = table[(table["part"] == 3) & (table["setting"] == "pair")].pivot_table(
-        index=["size", "change"], columns="tau", values="found", aggfunc="mean"
+        index=["size", "change"], columns=["tau", "spread"], values="found", aggfunc="mean"
     )
-    print(f"\nPart 3b. CNVs found by the default (pair), by tau ({args.replicates} replicates)\n")
+    by_tau.columns = [f"{tau}:{spread}" for tau, spread in by_tau.columns]
+    print("\nPart 3b. CNVs found by the default (pair), by scenario", end="")
+    print(f" ({args.replicates} replicates)\n")
     print(markdown(by_tau, digits=2))
 
 

@@ -548,11 +548,12 @@ Version 2 replaces both with z-scores and the segmentation of the next stage.
 
 `ifcnv call` continues with the segmentation and stops after it. It adds
 `segments.tsv` (the segments of every sample), `correlation.tsv` (the
-correlation between the noise of each pair of neighbouring targets) and two
-columns to `pon.tsv`: `breakpoints` and `residual_autocorrelation`. Under
-`results`, `provenance_call.json` records the correlation of each distance
-class, the standard deviation of the gene offsets, the penalty of a breakpoint
-and the number of PoN members with a breakpoint.
+correlation between the noise of each pair of neighbouring targets),
+`offsets.tsv` (the offset variance of each gene) and two columns to
+`pon.tsv`: `breakpoints` and `residual_autocorrelation`. Under `results`,
+`provenance_call.json` records the correlation of each distance class, the
+prior of the gene offsets, the penalty of a breakpoint and the number of PoN
+members with a breakpoint.
 
 ### Why the correlation between neighbouring targets matters
 
@@ -588,10 +589,11 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
   λ, constant along a segment; an offset o_b shared by all the targets of
   block b; and noise e_t. Blocks are runs of targets less than 100 kb apart
   (`block_gap`): roughly, genes. The offsets are independent between blocks
-  and samples, with variance τ². Within a block, the noise is a Gauss-Markov
-  chain: standard deviations σ_t, and correlation ρ_t between target t and
-  target t + 1, so that targets further apart correlate at the product of the
-  ρ between them. The noise of different blocks is independent.
+  and samples, with a variance τ_b² of each block, the same in every sample
+  (below). Within a block, the noise is a Gauss-Markov chain: standard
+  deviations σ_t, and correlation ρ_t between target t and target t + 1, so
+  that targets further apart correlate at the product of the ρ between them.
+  The noise of different blocks is independent.
 - Within a block, the precision matrix of the chain is tridiagonal. With
   u_t = x_t / σ_t, the whitened values w_t = (u_t − ρ u_{t−1}) / √(1 − ρ²) and
   the whitened design c_t = (1/σ_t − ρ/σ_{t−1}) / √(1 − ρ²) give, for a run of
@@ -601,19 +603,19 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
   sums come from cumulative sums, so the statistics of any run cost O(1).
 - A segment within one block absorbs the offset of its block in its level:
   its cost is its RSS and its level m. The level is tested against 0, so the
-  offset adds to its variance: 1/Σcc + τ².
+  offset adds to its variance: 1/Σcc + τ_b².
 - A segment that spans several blocks has one level λ, around which the means
   m_i of its parts (its targets in block i, of precision cc_i) vary by their
-  offsets. The covariance of a part is its chain's plus τ²11'; by the
+  offsets. The covariance of a part is its chain's plus τ_i²11'; by the
   Sherman-Morrison formula [34], the GLS quadratic form of the segment splits
-  into Σ RSS_i + Σ ω_i (m_i − λ̂)², with ω_i = 1 / (1/cc_i + τ²),
+  into Σ RSS_i + Σ ω_i (m_i − λ̂)², with ω_i = 1 / (1/cc_i + τ_i²),
   λ̂ = Σ ω_i m_i / Σ ω_i and Var(λ̂) = 1 / Σ ω_i. These are the weights of a
-  random-effects meta-analysis [35]: a part counts for at most 1/τ², however
+  random-effects meta-analysis [35]: a part counts for at most 1/τ_i², however
   many targets it has. With the statistics of whole blocks summed
   cumulatively, and those of the partial blocks at both ends of a segment
   kept for every target, the cost of any segment is still O(1).
 - That cost leaves out the log-determinant of the offsets,
-  Σ log(1 + τ² cc_i). Cutting a segment at the boundary between two blocks
+  Σ log(1 + τ_i² cc_i). Cutting a segment at the boundary between two blocks
   then gains (m_1 − m_2)² / (1/ω_1 + 1/ω_2), which follows χ² with one degree
   of freedom without CNV. With the log-determinant, boundaries between genes
   would be cheaper places for a breakpoint than pairs of targets within
@@ -674,34 +676,90 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
 
 - Beyond a few targets, the levels of the PoN members vary more than the
   Markov chain predicts (table above, L = 12 and 20): whole genes move, hence
-  the offsets of the model.
-- τ², σ_t and ρ_t are estimated together from the PoN members. Their z-scores
-  have standard deviations s_t (the noise model, section 8), which include
-  the offsets. For a given τ², σ_t = √(s_t² − τ²), but at least s_t / 2
+  the offsets of the model. Each block b has its own offset variance τ_b².
+- The noise model (section 8) gives each target a standard deviation s_t for
+  a sample of noise factor 1, estimated from the members' log2 ratios divided
+  by their factors k_j, offsets included. The noise within a block scales
+  with k_j and the offset does not, so s_t² = σ_t² + c τ_b², with c the mean of
+  1/k_j² over the members. In member j, the noise within the block has
+  standard deviation k_j σ_t, with σ_t = √(s_t² − c τ_b²) but at least s_t / 2
   (`min_within_sd`). Two neighbours of one block whose z-scores correlate at
   r (`shrunk`) have noise correlated at
-  ρ = (r − mean_j[τ² / (s s')]) / mean_j[σ σ' / (s s')], over the members j,
-  kept in [0, 0.98]; ρ = 0 between blocks. Under that chain, the GLS mean m of
-  a block of at least 5 targets (`min_block_targets`) in a member has variance
-  v, and v + τ² with its offset. τ² is the value at which the median of
-  m² / (v + τ²), over those blocks and the members, equals the median of χ²
-  with one degree of freedom, found by Brent's method [36]; 0 when the blocks
-  vary no more than the chain explains. The median keeps a few blocks
-  carrying a CNV from inflating τ.
+  ρ = (r − mean_j[τ_b² / (S S')]) / mean_j[k_j² σ σ' / (S S')], with S = k_j s_t,
+  kept in [0, 0.98]; ρ = 0 between blocks. The previous version took
+  σ_t = √(s_t² − τ²) in every member: it gave the members of small k_j too
+  much noise within blocks, and those of large k_j too little.
+- For a given τ_b², the log2 ratios x of the block in member j are Gaussian,
+  of covariance S_j + τ_b² 11', S_j being that of the chain. With the sums of
+  the whitened chain, cc = 1'S_j⁻¹1, cw = 1'S_j⁻¹x and ww = x'S_j⁻¹x, the
+  matrix determinant lemma and the Sherman-Morrison formula [34] give their
+  log-likelihood in O(n) per block:
+  −½ [log det(2π S_j) + log(1 + τ_b² cc) + ww − τ_b² cw² / (1 + τ_b² cc)].
+  It is computed on a grid of log τ_b² (from 10⁻⁶ to 1, step 0.25), σ_t and ρ
+  being recomputed at every point, summed over the members and interpolated
+  by cubic splines (step 0.01). This is the maximum likelihood of a variance
+  component [36]: the offset adds τ_b² to the covariance of every pair of
+  targets of the block, whatever their distance, while the chain's decays
+  with it, so the distant pairs tell the offset from the noise.
+- The τ_b² of the blocks share a scaled inverse χ² prior (d0 degrees of
+  freedom, scale s0²), as the variances of genes do in limma [4]. d0 and s0²
+  maximise the marginal likelihood of the blocks of at least 5 autosomal
+  targets (`min_block_targets`), each block's likelihood being integrated
+  over the prior on the grid (empirical Bayes [33]), and every block gets
+  the posterior mean of its τ_b². With fewer than 3 such blocks
+  (`min_offset_blocks`), all the blocks get one τ² (d0 = ∞, which the option
+  `offset_prior_df` also sets); blocks without any member get the prior
+  median.
+- A member whose block carries a CNV would inflate τ_b. Its GLS mean m of the
+  block, of variance v + τ_b² under the model (v from the chain), is left out
+  of the block's likelihood when m² / (v + τ_b²) exceeds the 0.999 quantile
+  of χ² with one degree of freedom: first against a robust estimate of each
+  block (the τ_b² at which the median of m² / (v + τ_b²) over the members
+  equals that of χ²), then against the posterior mean, until the members left
+  out no longer change.
+- Two other estimators were tried. The median of m² / (v + τ²) over all the
+  blocks (previous version) cannot give the blocks different variances. The
+  likelihood of the block means alone shrinks the offsets when the mean is
+  the GLS one: its weights come from the noise model fitted on the same
+  members, and favour the targets whose noise happens to cancel their gene's
+  offset. In simulated runs (n = 48, τ = 0.15), the regression of the
+  members' GLS means on their true offsets had a slope of 0.75 (0.90 for the
+  mean with equal weights), and τ̂ was 0.12. With equal weights, it is less
+  precise than the full likelihood: over 3 simulated runs per scenario, the
+  root mean square of log(τ̂_b / τ_g), each block on its own, was 0.24 and
+  0.14 against 0.14 and 0.08 for τ = 0.15 (n = 24 and 48), 0.33 and 0.19
+  against 0.19 and 0.11 for τ = 0.07, and about the same (0.25 to 0.36) with
+  τ_g spread over the genes.
 - The level of a segment is tested against 0, not against the rest of its gene:
   a CNV elsewhere in the gene would bias the contrast.
-- In the example run, τ = 0.053.
+- Samples outside the PoN (option `selection_correction`, off by default).
+  The Isolation Forest keeps out of the PoN the samples whose genes move most:
+  in simulated runs, the true offsets of the samples outside the PoN without
+  CNV had 1.0 to 1.6 times the variance of the members' (4 runs for each of
+  τ = 0.07 and 0.15, n = 24 and 48). The option gives those samples an
+  offset variance γ τ_b², γ ≥ 1 being estimated by maximum likelihood from
+  their GLS block means: the means beyond the members' 0.999 bound above are
+  left out, and the others taken as normal truncated at that bound [37]. A
+  bound that moved with γ would let the CNVs raise γ, which would then keep
+  them in. In the example run, γ = 13 (35 means). The samples outside the
+  PoN carry CNVs of whole genes at every scale (below), and within the bound
+  the mean of their m² / (v + τ_b²) is 2.32, against 0.99 under the members'
+  model truncated at the bound. With γ = 13, the t of the whole-gene segments of
+  those samples fall 3-fold: BRCA2 at −0.66 in N22D01235 goes from t = −9.0 to
+  |t| < 3, NF1 at −0.33 in D22D01243T from −4.6 to |t| < 3, and PTEN at −0.60
+  in N22D01235 from −3.2 to |t| < 3. These are the samples most likely to
+  carry CNVs, and γ cannot tell their CNVs from larger offsets: the option is
+  off by default.
 
 ### Penalty
 
 - β is calibrated by simulation, so that a sample without CNV whose noise
   follows the model gets at least one breakpoint with probability α (option
   `--segment-alpha`, 0.05 by default). Profiles without CNV are drawn from
-  the model: an offset of variance τ² per block, plus the chain within blocks,
-  with the ρ of the run and the standard deviations σ_t of a typical sample,
-  computed from the median over the members of s_t / k_j. A sample's factor
-  k_j scales its noise within blocks, not its offsets: β hardly depends on
-  it. For each profile, the critical penalty is the largest gain per
+  the model: an offset of variance τ_b² per block, plus the chain within
+  blocks, with the ρ of the run and the standard deviations σ_t of a sample
+  of factor 1. A sample's factor k_j scales its noise within blocks, not its
+  offsets: β hardly depends on it. For each profile, the critical penalty is the largest gain per
   breakpoint of a partition with one or two breakpoints over the whole
   chromosome, maximised over the chromosomes. β is the 1 − α quantile of the
   critical penalties of 1000 profiles (`--simulations`).
@@ -734,7 +792,16 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
   `n_eff` (the number of independent targets it is worth,
   1 + Σ(1 − ρ)/(1 + ρ) over its pairs of neighbours, with the ρ of the
   chain), `log2_ratio` (GLS level), `se` (its standard error, offsets
-  included: √(1/Σcc + τ²) within a block, √(1/Σω) across blocks) and `t`.
+  included: √(1/Σcc + τ_b²) within a block, √(1/Σω) across blocks) and `t`.
+- `offsets.tsv`: one row per block: `chrom`, `start` and `end`,
+  `first_target`, `last_target`, `targets`, `fitted` (whether it entered the
+  prior), `members` (the members whose data entered its likelihood),
+  `outliers` (the members left out), `tau_own` (the maximum likelihood
+  estimate of its offset's standard deviation, from the block alone) and
+  `tau` (the posterior mean of τ_b², as a standard deviation).
+- `provenance_call.json` records the prior (`offset_prior_df`,
+  `offset_prior_sd`) and γ (`offset_factor_outside_pon`, 1 when the option is
+  off).
 - `pon.tsv`: `breakpoints`, and `residual_autocorrelation`, the correlation
   between the whitened residuals of neighbouring targets within segments
   (near 0 when the correlation model fits the sample). It is only reported.
@@ -746,181 +813,240 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
 on 10 chromosomes: 15 genes of 8 to 20 exons, 1 to 4 overlapping amplicons per
 exon. Counts are Poisson; the extra-Poisson noise follows a Gauss-Markov chain
 along each gene, with ρ = 0.85 between overlapping amplicons (but 0 for 10 % of
-those pairs), 0.3 between exons and 0 between genes, and each gene of each
-sample carries an offset of standard deviation τ. Half of the samples carry
-one CNV of 1, 2, 5 or 20 targets, a loss (log2 −1) or a gain (log2 0.58). Each
-run is segmented four ways: ρ = 0 everywhere (independent), one ρ per class
-(class), ρ per pair (pair, the default) at α = 0.05, and pair at α = 0.01.
-The same runs were segmented by the previous version of this stage (commit
-b34af41), which had no offsets in the chain: ρ came from the z-scores, and τ
-only entered the standard error of a segment.
+those pairs), 0.3 between exons and 0 between genes. Each gene g of each
+sample carries an offset of standard deviation τ_g = τ exp(a Z_g − a²), Z_g
+standard normal, so that the mean of τ_g² is τ²: a = 0 gives every gene the
+same τ, a = 0.5 spreads them (τ_g from about 0.05 to 0.3 for τ = 0.15). Half
+of the samples carry one CNV of 1, 2, 5 or 20 targets inside a gene, a loss
+(log2 −1) or a gain (log2 0.58). Each run is segmented six ways: ρ = 0
+everywhere (independent), one ρ per class (class), the default (ρ per pair,
+τ_b per gene; pair), the default with one τ for all genes (common τ), with
+the factor γ outside the PoN (selection), and at α = 0.01. The previous
+version of this stage (commit 6b418c9: one τ, from the median of
+m² / (v + τ²), and σ_t = √(s_t² − τ²) whatever k_j) segmented the same runs
+for a = 0.
 
 Fraction of the samples without CNV that get at least one breakpoint (10
 runs per row; samples without CNV per row: 60, 120 and 240 for n = 12, 24
 and 48):
 
-| n | τ | Independent | Class | Pair | Pair, α = 0.01 | Pair, offsets ignored (b34af41) |
-|---|---|---|---|---|---|---|
-| 12 | 0 | 0.567 | 0.167 | 0.100 | 0.033 | 0.083 |
-| 12 | 0.07 | 0.650 | 0.217 | 0.150 | 0.083 | 0.250 |
-| 12 | 0.15 | 0.617 | 0.167 | 0.083 | 0.050 | 0.333 |
-| 24 | 0 | 0.775 | 0.133 | 0.042 | 0.008 | 0.033 |
-| 24 | 0.07 | 0.775 | 0.083 | 0.042 | 0.017 | 0.217 |
-| 24 | 0.15 | 0.692 | 0.233 | 0.083 | 0.033 | 0.342 |
-| 48 | 0 | 0.771 | 0.113 | 0.054 | 0.017 | 0.058 |
-| 48 | 0.07 | 0.750 | 0.212 | 0.083 | 0.037 | 0.221 |
-| 48 | 0.15 | 0.667 | 0.212 | 0.083 | 0.046 | 0.396 |
+| n | τ | a | Independent | Class | Pair | Common τ | Selection | Pair, α = 0.01 | Pair, 6b418c9 |
+|---|---|---|---|---|---|---|---|---|---|
+| 12 | 0 | 0 | 0.683 | 0.167 | 0.100 | 0.100 | 0.100 | 0.050 | 0.100 |
+| 12 | 0.07 | 0 | 0.783 | 0.217 | 0.167 | 0.183 | 0.167 | 0.133 | 0.150 |
+| 12 | 0.15 | 0 | 0.750 | 0.167 | 0.083 | 0.133 | 0.083 | 0.033 | 0.083 |
+| 12 | 0.15 | 0.5 | 0.817 | 0.300 | 0.217 | 0.217 | 0.217 | 0.083 | |
+| 24 | 0 | 0 | 0.800 | 0.142 | 0.025 | 0.025 | 0.025 | 0.008 | 0.042 |
+| 24 | 0.07 | 0 | 0.817 | 0.125 | 0.058 | 0.050 | 0.058 | 0.025 | 0.042 |
+| 24 | 0.15 | 0 | 0.792 | 0.292 | 0.158 | 0.175 | 0.158 | 0.067 | 0.083 |
+| 24 | 0.15 | 0.5 | 0.817 | 0.267 | 0.158 | 0.158 | 0.150 | 0.100 | |
+| 48 | 0 | 0 | 0.771 | 0.113 | 0.058 | 0.058 | 0.058 | 0.021 | 0.054 |
+| 48 | 0.07 | 0 | 0.779 | 0.188 | 0.083 | 0.092 | 0.083 | 0.037 | 0.083 |
+| 48 | 0.15 | 0 | 0.783 | 0.200 | 0.092 | 0.092 | 0.096 | 0.037 | 0.083 |
+| 48 | 0.15 | 0.5 | 0.800 | 0.183 | 0.092 | 0.113 | 0.079 | 0.013 | |
 
-Over the 420 samples without CNV of each τ, with ρ per pair at α = 0.05:
-5.7 % get a breakpoint for τ = 0, 8.1 % for τ = 0.07 and 8.3 % for τ = 0.15,
-against 5.5, 22.4 and 37.1 % when the offsets were ignored. At α = 0.01:
-1.7, 3.8 and 4.3 %. With independent targets, 57 to 78 % of the samples get a
-breakpoint; with one ρ per class, 8 to 23 %: the pairs whose correlation is 0
-look like breakpoints.
+Over the 420 samples without CNV of each scenario, with the default at
+α = 0.05: 5.5 % get a breakpoint for τ = 0, 8.8 % for τ = 0.07, 11.0 % for
+τ = 0.15 and 12.9 % for τ = 0.15 spread over the genes (6b418c9: 5.7, 8.1
+and 8.3 %). At α = 0.01: 2.1, 4.7, 4.5 and 4.8 %. With independent targets,
+68 to 82 % of the samples get a breakpoint; with one ρ per class, 11 to
+30 %: the pairs whose correlation is 0 look like breakpoints. The excess
+over α grows with τ; it comes from inside the genes (next table and
+below).
 
-Where those breakpoints fall (ρ per pair, α = 0.05, all runs of each τ):
+Where those breakpoints fall (default, α = 0.05, all runs of each scenario):
 
-| τ | Between two genes | Between two genes, offsets ignored | Inside genes | Inside genes, offsets ignored |
-|---|---|---|---|---|
-| 0 | 0 | 0 | 28 | 27 |
-| 0.07 | 3 | 41 | 37 | 69 |
-| 0.15 | 3 | 141 | 51 | 56 |
+| τ | a | Between two genes | Inside genes | Between two genes, 6b418c9 | Inside genes, 6b418c9 |
+|---|---|---|---|---|---|
+| 0 | 0 | 0 | 29 | 0 | 28 |
+| 0.07 | 0 | 0 | 45 | 3 | 37 |
+| 0.15 | 0 | 1 | 57 | 3 | 51 |
+| 0.15 | 0.5 | 4 | 73 | | |
 
 Standard deviation of t over the segments that span a whole chromosome in
 samples without CNV (1 when t is calibrated): chromosomes of one gene, and,
-for the default, chromosomes of two genes; `pair, no offset` leaves τ out of
-the standard error of the one-gene segments:
+for the default, chromosomes of two genes; `pair, no offset` leaves τ_b out
+of the standard error of the one-gene segments:
 
-| n | τ | Independent | Class | Pair | Pair, no offset | Pair, two genes |
+| n | τ | a | Independent | Class | Pair | Common τ | Selection | Pair, no offset | Pair, two genes | Pair, 6b418c9 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 12 | 0 | 0 | 0.76 | 0.89 | 0.84 | 0.85 | 0.83 | 0.92 | 0.80 | 0.90 |
+| 12 | 0.07 | 0 | 0.77 | 0.82 | 0.79 | 0.79 | 0.77 | 2.22 | 0.69 | 1.17 |
+| 12 | 0.15 | 0 | 0.95 | 0.99 | 0.97 | 1.00 | 0.93 | 4.27 | 0.85 | 1.25 |
+| 12 | 0.15 | 0.5 | 1.02 | 1.12 | 1.08 | 1.27 | 1.03 | 4.33 | 0.88 | |
+| 24 | 0 | 0 | 0.91 | 0.91 | 0.88 | 0.88 | 0.88 | 0.96 | 0.83 | 0.93 |
+| 24 | 0.07 | 0 | 0.95 | 0.92 | 0.87 | 0.86 | 0.86 | 2.17 | 0.84 | 1.04 |
+| 24 | 0.15 | 0 | 0.99 | 1.02 | 0.99 | 1.00 | 0.94 | 4.51 | 0.91 | 1.13 |
+| 24 | 0.15 | 0.5 | 1.07 | 1.04 | 1.01 | 1.09 | 0.94 | 3.90 | 0.94 | |
+| 48 | 0 | 0 | 0.94 | 0.94 | 0.91 | 0.92 | 0.91 | 0.99 | 0.91 | 0.97 |
+| 48 | 0.07 | 0 | 0.98 | 0.98 | 0.94 | 0.96 | 0.94 | 2.36 | 0.88 | 1.03 |
+| 48 | 0.15 | 0 | 0.98 | 0.99 | 0.97 | 0.99 | 0.94 | 4.42 | 0.92 | 1.05 |
+| 48 | 0.15 | 0.5 | 1.01 | 1.01 | 0.99 | 1.15 | 0.95 | 3.62 | 0.95 | |
+
+t is now calibrated within a gene (0.79 to 1.08, against 0.90 to 1.25 for
+6b418c9, whose τ was too small), and slightly conservative across two genes
+(0.69 to 0.95). When the genes have different τ_g, one τ for all of them
+leaves t too large (1.09 to 1.27). Without τ_b in the standard error, t would
+be 2 to 4.5 times too large.
+
+The offset standard deviation of each gene against its true τ_g: mean and
+standard deviation of log(τ̂_g / τ_g) over the 15 genes and 10 runs:
+
+| n | τ | a | Pair: mean | Pair: sd | Common τ: mean | Common τ: sd |
 |---|---|---|---|---|---|---|
-| 12 | 0 | 1.00 | 0.94 | 0.90 | 0.90 | 0.87 |
-| 12 | 0.07 | 1.09 | 1.15 | 1.17 | 1.71 | 1.02 |
-| 12 | 0.15 | 1.14 | 1.22 | 1.25 | 2.80 | 1.09 |
-| 24 | 0 | 1.01 | 0.94 | 0.93 | 0.95 | 0.90 |
-| 24 | 0.07 | 1.05 | 1.03 | 1.04 | 1.92 | 1.02 |
-| 24 | 0.15 | 1.09 | 1.11 | 1.13 | 3.56 | 1.04 |
-| 48 | 0 | 1.02 | 0.99 | 0.97 | 0.98 | 0.97 |
-| 48 | 0.07 | 1.01 | 1.02 | 1.03 | 2.20 | 0.95 |
-| 48 | 0.15 | 1.06 | 1.05 | 1.05 | 3.70 | 0.99 |
+| 12 | 0.07 | 0 | 0.152 | 0.106 | 0.145 | 0.073 |
+| 12 | 0.15 | 0 | 0.004 | 0.095 | −0.023 | 0.067 |
+| 12 | 0.15 | 0.5 | 0.068 | 0.467 | −0.013 | 0.543 |
+| 24 | 0.07 | 0 | 0.014 | 0.069 | 0.013 | 0.035 |
+| 24 | 0.15 | 0 | −0.038 | 0.088 | −0.050 | 0.073 |
+| 24 | 0.15 | 0.5 | −0.015 | 0.341 | −0.110 | 0.448 |
+| 48 | 0.07 | 0 | −0.015 | 0.091 | −0.022 | 0.047 |
+| 48 | 0.15 | 0 | −0.066 | 0.067 | −0.084 | 0.031 |
+| 48 | 0.15 | 0.5 | −0.012 | 0.288 | −0.144 | 0.531 |
 
-t is calibrated within a gene (0.90 to 1.25; the values furthest from 1 are
-for n = 12, where τ is estimated from the fewest members) and across two
-genes (0.87 to 1.09). Without τ in the standard error, it would be too large
-by 71 to 270 % as soon as genes carry offsets.
+τ_g is estimated within 7 % on average from n = 24 on (15 % too large for
+n = 12 and τ = 0.07). When the genes share one τ, a τ per gene costs some
+precision (standard deviation of the log error 0.07 to 0.11, against 0.03 to
+0.07 with one τ); when they do not, it gains (0.29 to 0.47, against 0.45 to
+0.54). The estimate of 6b418c9 was 15 to 23 % too small for τ = 0.15 (0.115 to
+0.127).
 
 CNVs found (a segment with a reciprocal overlap of at least 50 % and the same
 sign), in runs without gene offsets:
 
 | Targets | Change | Independent | Class | Pair | Pair, α = 0.01 | Pair, exact bounds | Pair, median \|t\| |
 |---|---|---|---|---|---|---|---|
-| 1 | gain | 0.12 | 0.24 | 0.20 | 0.16 | 0.20 | 5.7 |
+| 1 | gain | 0.12 | 0.28 | 0.24 | 0.16 | 0.24 | 5.5 |
 | 1 | loss | 0.62 | 0.73 | 0.72 | 0.67 | 0.70 | 7.0 |
-| 2 | gain | 0.22 | 0.28 | 0.28 | 0.16 | 0.28 | 5.6 |
-| 2 | loss | 1.00 | 1.00 | 1.00 | 0.97 | 0.98 | 8.3 |
-| 5 | gain | 0.95 | 0.80 | 0.75 | 0.62 | 0.65 | 6.7 |
+| 2 | gain | 0.22 | 0.28 | 0.30 | 0.18 | 0.30 | 5.5 |
+| 2 | loss | 1.00 | 1.00 | 1.00 | 0.98 | 0.98 | 8.3 |
+| 5 | gain | 0.95 | 0.85 | 0.75 | 0.65 | 0.65 | 6.7 |
 | 5 | loss | 1.00 | 1.00 | 1.00 | 1.00 | 0.98 | 10.7 |
-| 20 | gain | 1.00 | 1.00 | 1.00 | 1.00 | 0.85 | 12.5 |
-| 20 | loss | 0.98 | 1.00 | 1.00 | 1.00 | 0.92 | 21.8 |
+| 20 | gain | 1.00 | 1.00 | 1.00 | 1.00 | 0.85 | 12.3 |
+| 20 | loss | 0.98 | 1.00 | 1.00 | 1.00 | 0.92 | 21.4 |
 
 40 to 60 CNVs per row (gains of 5 and 20 targets only occur with n = 24 and 48).
 
 With ρ per pair at α = 0.05, losses (log2 −1) are found 72 % of the time when
-they cover one target, always from two targets on; gains (log2 0.58) 20 % of
-the time for one target, 28 % for two, 75 % for five and always for 20. The
+they cover one target, always from two targets on; gains (log2 0.58) 24 % of
+the time for one target, 30 % for two, 75 % for five and always for 20. The
 bounds are exact for most CNVs found. Modelling the correlation helps short
 events among correlated neighbours: a deviation that the neighbours do not
 share is unlikely under the chain, so one-target losses are found 72 % of the
 time against 62 % with independent targets. Independent targets find more
 gains of five targets (95 % against 75 %), but at the price of a breakpoint in
-57 to 78 % of the samples without CNV.
+68 to 82 % of the samples without CNV.
 
-CNVs found with ρ per pair at α = 0.05, by τ:
+CNVs found by the default at α = 0.05, by scenario (τ, a):
 
-| Targets | Change | τ = 0 | τ = 0.07 | τ = 0.07, offsets ignored | τ = 0.15 | τ = 0.15, offsets ignored |
+| Targets | Change | 0, 0 | 0.07, 0 | 0.15, 0 | 0.15, 0.5 | 0.15, 0 (6b418c9) |
 |---|---|---|---|---|---|---|
-| 1 | gain | 0.20 | 0.14 | 0.14 | 0.08 | 0.04 |
-| 1 | loss | 0.72 | 0.73 | 0.75 | 0.57 | 0.58 |
-| 2 | gain | 0.28 | 0.30 | 0.20 | 0.18 | 0.10 |
-| 2 | loss | 1.00 | 0.82 | 0.80 | 0.78 | 0.78 |
-| 5 | gain | 0.75 | 0.72 | 0.62 | 0.33 | 0.25 |
-| 5 | loss | 1.00 | 1.00 | 1.00 | 0.98 | 0.88 |
-| 20 | gain | 1.00 | 1.00 | 1.00 | 0.93 | 0.75 |
-| 20 | loss | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| 1 | gain | 0.24 | 0.16 | 0.08 | 0.08 | 0.08 |
+| 1 | loss | 0.72 | 0.73 | 0.62 | 0.57 | 0.57 |
+| 2 | gain | 0.30 | 0.34 | 0.18 | 0.28 | 0.18 |
+| 2 | loss | 1.00 | 0.82 | 0.82 | 0.78 | 0.78 |
+| 5 | gain | 0.75 | 0.82 | 0.42 | 0.62 | 0.33 |
+| 5 | loss | 1.00 | 1.00 | 0.98 | 0.95 | 0.98 |
+| 20 | gain | 1.00 | 1.00 | 0.95 | 0.95 | 0.93 |
+| 20 | loss | 1.00 | 1.00 | 1.00 | 0.98 | 1.00 |
 
-Modelling the offsets does not cost sensitivity; it gains some for τ = 0.15
-(gains of 5 targets: 0.33 against 0.25; of 20 targets: 0.93 against 0.75).
-Sensitivity still falls as τ grows, although a CNV inside a gene is judged
-against the rest of its gene, where the offset cancels: probably because τ
-is underestimated (below), which leaves part of the offsets in σ_t and ρ_t.
+Sensitivity is that of 6b418c9 or better (gains of 5 targets for τ = 0.15:
+0.42 against 0.33), partly thanks to the excess of breakpoints inside genes
+(below). It still falls as τ grows, although a CNV inside a gene is judged
+against the rest of its gene, where the offset cancels: the gains of 5
+targets, 0.75 for τ = 0, are found 42 % of the time for τ = 0.15.
+
+On profiles drawn from the fitted model (part 1 of the benchmark, 4000
+profiles per run), the fraction with a breakpoint is 0.047 to 0.068 for
+α = 0.05 and 0.008 to 0.017 for α = 0.01: the penalty is right for the model.
+The excess on the simulated runs is a gap between the model and the runs.
 
 ### What the offsets leave
 
-- τ is underestimated. Over 4 simulated runs, the mean τ̂ is 0.046, 0.056
-  and 0.062 for τ = 0.07 (n = 12, 24 and 48), and 0.116, 0.115 and 0.127 for
-  τ = 0.15. Two causes. The Isolation Forest keeps out of the PoN the samples whose genes
-  move most: for n = 48 and τ = 0.15, the variance of the true offsets is
-  0.0200 among the members and 0.0240 among the other samples without CNV.
-  And the median of m² / (v + τ²) falls below the covariance of distant
-  targets of a gene in the members (median over the pairs at least 10
-  targets apart; in two runs, τ̂² = 0.0196 against 0.0212, and 0.0160
-  against 0.0179). The offsets left out of τ stay in σ_t and ρ_t:
-  for n = 48, ρ between neighbouring exons is 0.29 for τ = 0.15 against 0.21
-  for τ = 0 (means over the pairs and the 4 runs). This is the likely source of the excess of breakpoints inside
-  genes (8 % of the samples without CNV at α = 0.05).
-- One τ for all genes. In the example run, the mean of m² / (v + τ²) over the
-  13 members (1 when τ fits the gene) is 1.0 for NF1, 1.2 for KIT, 1.7 for
-  PDGFRA, 2.5 for PTEN and 3.1 for BRCA2, where one member, D22D01253T, has a
-  level of +0.32 (t = 4.9). In genes whose offsets are larger than τ, the
-  segments get a t that is too large and the boundaries more breakpoints than
-  α allows.
+- The noise within genes comes from a difference. σ_t² = s_t² − c τ_b², and
+  the ρ of the chain is the z-scores' correlation minus the offsets' share.
+  When τ_b² is as large as the noise, small errors of τ̂_b move ρ a lot: for
+  one noise factor, dρ/dτ_b² = −s²(1 − r) / σ⁴, with r the z-scores'
+  correlation. Between the exons of two simulated runs with τ = 0.15 and
+  n = 48 (medians: s² = 0.041 and 0.044, σ² = 0.022, r = 0.57 and 0.58),
+  10 % more τ̂² takes ρ from 0.21 and 0.22 to 0.12 and 0.15 (about 0.2 for
+  the simulated noise, Poisson included). A chain that is too weakly
+  correlated makes the contrasts within a
+  gene look stronger than they are, hence the breakpoints inside genes. With
+  τ̂_b² multiplied by 0.8 (ρ recomputed), the samples without CNV with a
+  breakpoint fall from 9.7 to 1.4 % (n = 24) and from 12.5 to 4.2 % (n = 48;
+  6 runs each, τ = 0.15). In runs simulated the same way, the differences
+  between neighbours, where the offset cancels, have the variance the model
+  predicts (observed over predicted, 0.89 to 0.98): the gap is at longer
+  range. The previous version underestimated τ, which left part of the
+  offsets in σ_t and ρ and hid the gap, at the cost of t too large across
+  whole genes. To close it, the noise within genes could be estimated from
+  contrasts in which the offset cancels (deviations of the targets from
+  their gene's mean in each member), instead of by difference.
+- A gene with CNVs in several members gets a large τ_b, which hides them.
+  In the example run, τ_PTEN = 0.169, against 0.064 to 0.091 for the other
+  genes; the members' PTEN levels include +0.54 (E22D01256T), −0.39
+  (M22D01252) and +0.22 (X22D01254), none left out at the 0.999 bound
+  under τ = 0.169. Whether they are CNVs or a gene that moves more than the
+  others cannot be told from this run.
 - Offsets taken as independent. In the example run, the means of the 5 genes
-  over the 13 members correlate from −0.80 (BRCA2 and NF1) to 0.62 (KIT and
+  over the 13 members correlate from −0.81 (BRCA2 and NF1) to 0.64 (KIT and
   NF1); with 13 members, |r| > 0.55 has a probability below 5 % for
   independent genes (Fisher's z [32]). BRCA2 and NF1 hold 304 of the 387
   targets, so they set the median of ratios of the normalisation [3]: when
   one moves up in a sample, the normalisation moves the other down, which may
   explain their correlation. For the segmentation, only genes of the
-  same chromosome matter: PDGFRA and KIT correlate at 0.49 (0.79 for the
-  z-scores of the last target of PDGFRA and the first of KIT). Offsets that
+  same chromosome matter: PDGFRA and KIT correlate at 0.42. Offsets that
   move together make a breakpoint between them rarer, and the t of a segment
   over both larger, than the model says.
 - Within genes, the halves and the quarters of the genes of the members
   differ less than the chain predicts: the median of d² / Var(d), with the
   exact variance of the difference under the chain (the offset cancels), is
-  0.79 and 0.58 times that of χ² with one degree of freedom (65 and 195
-  differences; 0.78 and 0.56 with the chain of the previous version). An
-  underestimated τ, which leaves part of the offsets in σ_t, makes Var(d) too
-  large.
+  0.89 and 0.63 times that of χ² with one degree of freedom (65 and 195
+  differences; 0.78 and 0.56 with the chain of the z-scores). In the example
+  run, the model overstates the noise within genes at these scales, unlike
+  in the simulations.
 
 ### Example run of ifCNV 0.2
 
 The run has no BED file: the coordinates were rebuilt from the target names
 (overlapping amplicons 100 bp apart, exons 3 kb apart, genes 1 Mb apart), so
-the distance classes are approximate. Each of the 5 genes is a block.
+the distance classes are approximate. Each of the 5 genes is a block. "Was"
+gives the values of the previous version (6b418c9: one τ = 0.053 for all
+genes).
 
 - Correlation of the z-scores: 0.83 for the class `overlap` (the amplicons of
   an exon; 250 pairs, spread 1.09 on Fisher's scale, weight 0.92), 0.29 for
-  the other pairs (133 pairs, weight 0.74). τ = 0.053. The noise within
-  blocks correlates at 0.82 within exons and 0.30 between them (means over
-  the pairs, against 0.83 and 0.33 for the z-scores). β = 12.9.
-- PoN members with a breakpoint: 2 of 13, as when the offsets were ignored.
-  X22D01254 has a loss of BRCA2 exons 2-3 (3 targets, log2 −0.95, t = −9.3)
-  and D22D01259T a loss of NF1 exon 15 (2 targets, −0.82, t = −5.4), and now
-  also of NF1 exons 43-44 (5 targets, −0.38, t = −4.8), where X22D00867 has a
-  deep loss of two targets (−4.62): a site to watch for recurrent dropouts.
-- Other segments with |t| ≥ 4: chr4 (PDGFRA to KIT, 61 targets) gained in
-  N22D01242 (log2 1.91, t = 30.7), P22D01262 (1.39, t = 23.7) and N22D01235
-  (1.30, t = 19.6); PTEN lost in N22D01242 (−2.58, t = −19.9) and N22D01235
-  (−0.61, t = −4.3); BRCA2 lost in N22D01235 (−0.66, t = −10.1) and gained in
-  D22D01243T (0.75, t = 11.3); BRCA2 exon 2 lost in D22D01255T (one target,
-  −4.97, t = −7.3); NF1 lost in D22D01243T (−0.33, t = −5.2); and BRCA2 as a
-  whole at +0.32 (t = 4.9) in D22D01253T, a PoN member without breakpoint.
-- X22D00867, whose noise factor is 6.6, has 9 breakpoints and segments with
-  |t| up to 5.7: the calling stage will need a rule for such samples.
-- P22D01258, not a member, has one breakpoint more than when the offsets were
-  ignored: BRCA2 exon 11 is cut in three (log2 −0.20, +0.03 and −0.23,
-  |t| < 3).
-- Residual autocorrelation: −0.11 to 0.13.
+  the other pairs (133 pairs, weight 0.74). The noise within blocks
+  correlates at 0.81 within exons and 0.28 between them (means over the
+  pairs). β = 13.0, was 12.9.
+- Offsets: τ_b = 0.091 for PDGFRA, 0.089 for KIT, 0.169 for PTEN, 0.065 for
+  BRCA2 and 0.064 for NF1 (0.101, 0.098, 0.179, 0.063 and 0.065 from each
+  block alone); prior with d0 = 4.5 degrees of freedom and s0 = 0.077. One
+  member is left out of BRCA2: D22D01253T, whose BRCA2 is at +0.32.
+- PoN members with a breakpoint: 2 of 13, as before. X22D01254 has a loss of BRCA2
+  exons 2-3 (3 targets, log2 −0.95, t = −8.9) and D22D01259T a loss of NF1
+  exon 15 (2 targets, −0.82, t = −5.1) and of NF1 exons 43-44 (5 targets,
+  −0.38, t = −4.3), where X22D00867 has a deep loss of two targets (−4.60): a
+  site to watch for recurrent dropouts.
+- Whole genes: chr4 (PDGFRA to KIT, 61 targets) gained in N22D01242 (log2
+  1.91, t = 24.7, was 30.7), P22D01262 (1.39, 18.4, was 23.7) and N22D01235
+  (1.30, 16.2, was 19.6); BRCA2 lost in N22D01235 (−0.66, −9.0, was −10.1)
+  and gained in D22D01243T (0.75, 10.1, was 11.3); NF1 lost in D22D01243T
+  (−0.33, −4.6, was −5.2); PTEN lost in N22D01235 (−0.60, −3.2, was −4.3);
+  BRCA2 at +0.32 in D22D01253T, a member (4.4, was 4.9). The t now follow each
+  gene's τ: PTEN, whose τ is the largest, loses the most.
+- PTEN in N22D01242 is cut in two: exons 1-5 at −2.95 (t = −14.3) and 6-9 at
+  −2.34 (−12.1); it was one segment at −2.58 (−19.9). Since τ_PTEN is large,
+  less of the targets' variance is left to the noise within PTEN, whose
+  contrasts weigh more: P22D01258 also gets PTEN exon 1 apart (one target,
+  −0.60, t = −2.5).
+- Other segments with |t| ≥ 4: BRCA2 exon 2 lost in D22D01255T (one target,
+  −4.97, t = −7.3), and in X22D00867, whose noise factor is 6.6, losses of
+  BRCA2 exons 2-3 (−2.70, t = −4.3), exon 11 (−5.85, −6.3) and NF1 exon 43
+  (−4.60, −5.0). X22D00867 has 12 breakpoints, was 9: the calling stage will
+  need a rule for such samples. P22D01258 has 7, was 6.
+- Residual autocorrelation: −0.10 to 0.15, was −0.11 to 0.13.
 
 ### ifCNV 0.2 options for this stage
 
@@ -1021,6 +1147,9 @@ them per region. Version 2 replaces both with this stage. Its options:
 35. DerSimonian R, Laird N. Meta-analysis in clinical trials. *Control Clin
     Trials* 1986;7:177-188.
     [doi:10.1016/0197-2456(86)90046-2](https://doi.org/10.1016/0197-2456(86)90046-2)
-36. Brent RP. *Algorithms for Minimization without Derivatives*. Prentice-Hall,
-    1973; as implemented in SciPy, `scipy.optimize.brentq`:
-    <https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.brentq.html>
+36. Harville DA. Maximum likelihood approaches to variance component
+    estimation and to related problems. *J Am Stat Assoc* 1977;72:320-338.
+    [doi:10.1080/01621459.1977.10480998](https://doi.org/10.1080/01621459.1977.10480998)
+37. Cohen AC. Estimating the mean and variance of normal populations from
+    singly truncated and doubly truncated samples. *Ann Math Stat*
+    1950;21:557-569. <https://projecteuclid.org/euclid.aoms/1177729751>

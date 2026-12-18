@@ -33,11 +33,12 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+import warnings
 from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
-from scipy import optimize, stats
+from scipy import interpolate, optimize, special, stats
 
 from ifcnv.config import SegmentConfig
 from ifcnv.noise import NoiseModel
@@ -280,10 +281,11 @@ class Chain:
 
     With ``blocks`` (one label per target, constant over runs of targets), the
     chain is cut between blocks, and each block carries an offset of variance
-    ``tau2``. The cost of a segment is then the least, over its level d, of
-    (x - d)' V^-1 (x - d), where V adds tau2 11' to the covariance of each of
-    its parts (its runs of targets in one block). For a segment within one
-    block, that is its residual sum of squares, whatever tau2.
+    ``tau2`` (a scalar, one value per target, constant within blocks, or one
+    per target and column). The cost of a segment is then the least, over its
+    level d, of (x - d)' V^-1 (x - d), where V adds tau2 11' to the covariance
+    of each of its parts (its runs of targets in one block). For a segment
+    within one block, that is its residual sum of squares, whatever tau2.
     """
 
     def __init__(
@@ -292,7 +294,7 @@ class Chain:
         sigma: np.ndarray,
         rho: np.ndarray,
         blocks: np.ndarray | None = None,
-        tau2: float = 0.0,
+        tau2: np.ndarray | float = 0.0,
     ) -> None:
         x = np.asarray(x, dtype=float)
         if x.ndim == 1:
@@ -334,7 +336,8 @@ class Chain:
         #: Cost of a breakpoint just before each target: the log-determinant of
         #: the covariance rises by -log(1 - rho^2) when the chain is cut there.
         self.cut_cost = np.concatenate([[0.0], -np.log1p(-(rho**2))])
-        self.tau2 = float(tau2)
+        tau2 = np.asarray(tau2, dtype=float)
+        self.tau2 = np.broadcast_to(tau2.reshape(n, -1) if tau2.ndim else tau2, x.shape)
         self.block = block
         first = np.flatnonzero(np.concatenate([[True], block[1:] != block[:-1]]))
         last = np.concatenate([first[1:] - 1, [n - 1]]) if n else first
@@ -369,7 +372,7 @@ class Chain:
         cc = self.start_cc[s] + self.cum_cc[e] - self.cum_cc[s]
         ww = self.start_ww[s] + self.cum_ww[e] - self.cum_ww[s]
         mean = cw / cc
-        weight = cc / (1 + self.tau2 * cc)
+        weight = cc / (1 + self.tau2[s] * cc)
         return np.stack([ww - cw * mean, weight, weight * mean, weight * mean**2])
 
     def costs_ending_at(self, e: int) -> np.ndarray:
@@ -413,7 +416,7 @@ class Chain:
         variance, offsets included, one value per column."""
         if self.block[s] == self.block[e]:
             cw, cc, _ = self.sums(s, e)
-            return cw / cc, 1 / cc + self.tau2
+            return cw / cc, 1 / cc + self.tau2[s]
         between = self.prefix[:, self.block[e]] - self.prefix[:, self.block[s] + 1]
         parts = self.tail[:, s] + between + self.head[:, e]
         return parts[2] / parts[1], 1 / parts[1]
@@ -502,11 +505,12 @@ def null_profiles(
     n_profiles: int,
     rng: np.random.Generator,
     blocks: np.ndarray | None = None,
-    tau: float = 0.0,
+    tau: np.ndarray | float = 0.0,
 ) -> np.ndarray:
     """Profiles without CNV (targets in rows): Gauss-Markov chains of standard
     deviation ``sigma`` and neighbour correlations ``rho``, cut between
-    ``blocks``, plus an offset of standard deviation ``tau`` per block."""
+    ``blocks``, plus an offset per block, of standard deviation ``tau`` (a
+    scalar, or one value per target, constant within blocks)."""
     sigma = np.asarray(sigma, dtype=float)
     rho = np.asarray(rho, dtype=float)
     labels = np.zeros(len(sigma), dtype=np.intp) if blocks is None else np.asarray(blocks)
@@ -519,9 +523,11 @@ def null_profiles(
     for t in range(1, len(sigma)):
         unit[t] = rho[t - 1] * unit[t - 1] + scale[t - 1] * noise[t]
     profiles = unit * sigma[:, np.newaxis]
-    if tau > 0:
+    tau = np.broadcast_to(np.asarray(tau, dtype=float), (len(sigma),))
+    if (tau > 0).any():
         block = np.concatenate([[0], np.cumsum(~same)])
-        profiles += tau * rng.standard_normal((block[-1] + 1, n_profiles))[block]
+        offsets = rng.standard_normal((block[-1] + 1, n_profiles))[block]
+        profiles += tau[:, np.newaxis] * offsets
     return profiles
 
 
@@ -534,7 +540,7 @@ def calibrate_penalty(
     simulations: int,
     seed: int,
     blocks: np.ndarray | None = None,
-    tau2: float = 0.0,
+    tau2: np.ndarray | float = 0.0,
 ) -> float:
     """Penalty with which a profile without CNV gets a breakpoint with
     probability ``alpha``, estimated on simulated profiles.
@@ -546,20 +552,61 @@ def calibrate_penalty(
     """
     rng = np.random.default_rng(seed)
     critical = np.full(simulations, -math.inf)
+    tau2 = np.broadcast_to(np.asarray(tau2, dtype=float), (len(sigma),))
     for chain_rows in chains:
         if chain_rows.stop - chain_rows.start < 2:
             continue
         sd = sigma[chain_rows]
         r = rho[chain_rows.start : chain_rows.stop - 1]
         b = None if blocks is None else blocks[chain_rows]
-        profiles = null_profiles(sd, r, simulations, rng, b, math.sqrt(tau2))
-        critical = np.maximum(critical, critical_penalties(Chain(profiles, sd, r, b, tau2)))
+        t2 = tau2[chain_rows]
+        profiles = null_profiles(sd, r, simulations, rng, b, np.sqrt(t2))
+        critical = np.maximum(critical, critical_penalties(Chain(profiles, sd, r, b, t2)))
     if not np.isfinite(critical).any():
         return 0.0
     return max(float(np.quantile(critical, 1 - alpha)), 0.0)
 
 
 # --- offsets of genes -------------------------------------------------------------
+
+#: Smallest and largest offset variances of the grid on which the likelihood
+#: of each block is computed (log2 ratio squared).
+MIN_OFFSET_VARIANCE = 1e-6
+MAX_OFFSET_VARIANCE = 1.0
+
+#: Largest array (targets x members x grid points) computed at once.
+GRID_CHUNK = 2_000_000
+
+#: Step of that grid, in natural log of the variance. The log-likelihoods are
+#: interpolated (cubic spline) on a grid FINE_STEP apart, on which the prior
+#: is integrated.
+GRID_STEP = 0.25
+FINE_STEP = 0.01
+
+#: Bounds of the degrees of freedom of the prior of the offset variances.
+PRIOR_DF_BOUNDS = (0.1, 1000.0)
+
+#: A block mean m of variance v + tau2 under the model is left out as an
+#: outlier (a CNV, typically) when m^2 / (v + tau2) exceeds this quantile of
+#: chi-squared with one degree of freedom.
+OUTLIER_CHI2 = float(stats.chi2.ppf(0.999, 1))
+
+#: Largest factor of the offset variances of the samples outside the PoN.
+MAX_SELECTION = 100.0
+
+BLOCK_COLUMNS = (
+    "chrom",
+    "start",
+    "end",
+    "first_target",
+    "last_target",
+    "targets",
+    "fitted",
+    "members",
+    "outliers",
+    "tau_own",
+    "tau",
+)
 
 
 def target_blocks(targets: pd.DataFrame, gap: int) -> np.ndarray:
@@ -570,18 +617,25 @@ def target_blocks(targets: pd.DataFrame, gap: int) -> np.ndarray:
     return np.concatenate([[0], np.cumsum(new)]) if len(targets) else np.zeros(0, dtype=int)
 
 
-def within_block_sd(sd: np.ndarray, tau2: float, floor: float) -> np.ndarray:
+def within_block_sd(sd: np.ndarray, offset: np.ndarray | float, floor: float) -> np.ndarray:
     """Standard deviation of the noise once the offset of the block is taken
-    out: sqrt(sd^2 - tau2), but at least ``floor`` x sd."""
+    out: sqrt(sd^2 - offset), but at least ``floor`` x sd.
+
+    For a sample of noise factor 1, ``sd`` is the standard deviation of the
+    noise model and ``offset`` is c x tau2, with c the mean of 1 / k^2 over the
+    PoN members: the noise model estimates sd^2 as the variance of r / k over
+    the members, in which the noise within blocks (which scales with k)
+    contributes sigma^2 and the offset (which does not) tau2 / k^2.
+    """
     sd = np.asarray(sd, dtype=float)
-    return np.sqrt(np.maximum(sd**2 - tau2, (floor * sd) ** 2))
+    return np.sqrt(np.maximum(sd**2 - offset, (floor * sd) ** 2))
 
 
 def within_block_rho(
     shrunk: np.ndarray,
     sd: np.ndarray,
     sigma: np.ndarray,
-    tau2: float,
+    tau2: np.ndarray | float,
     same_block: np.ndarray,
     max_rho: float,
 ) -> np.ndarray:
@@ -591,114 +645,485 @@ def within_block_rho(
     Over the members j, with total standard deviations s and standard
     deviations without the offset sigma, the z-scores of two neighbours
     correlate at mean(tau2 / (s s')) + rho mean(sigma sigma' / (s s')).
-    Kept in [0, max_rho]; 0 between blocks.
+    Kept in [0, max_rho]; 0 between blocks, and where undefined.
+
+    Args:
+        shrunk: Correlation of the z-scores of each pair of neighbours.
+        sd: Total standard deviations of the members (targets in rows).
+        sigma: Their standard deviations without the offset; trailing axes
+            (a grid of offset variances) carry over to the result.
+        tau2: Offset variance of each pair (its first target's block): a
+            scalar, one value per pair, or one per pair and point of the
+            trailing axes.
+        same_block: Pairs within one block.
+        max_rho: Largest correlation.
     """
-    total = sd[:-1] * sd[1:]
-    offset = _row_mean(tau2 / total)
-    noise = _row_mean(sigma[:-1] * sigma[1:] / total)
-    rho = np.zeros(len(total))
-    defined = np.isfinite(offset) & np.isfinite(noise) & (noise > 0) & np.isfinite(shrunk)
-    rho[defined] = (shrunk[defined] - offset[defined]) / noise[defined]
-    rho = np.clip(rho, 0.0, max_rho)
-    rho[~same_block] = 0.0
+    sd = np.asarray(sd, dtype=float)
+    sigma = np.asarray(sigma, dtype=float)
+    extra = (1,) * (sigma.ndim - sd.ndim)
+    total = (sd[:-1] * sd[1:]).reshape(len(sd) - 1, sd.shape[1], *extra)
+    tau2 = np.asarray(tau2, dtype=float)
+    if tau2.ndim:
+        tau2 = tau2.reshape(tau2.shape[0], 1, *tau2.shape[1:])
+    offset = _member_mean(tau2 / total)
+    noise = _member_mean(sigma[:-1] * sigma[1:] / total)
+    shrunk = np.asarray(shrunk, dtype=float).reshape(-1, *extra)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rho = (shrunk - offset) / noise
+    rho = np.clip(np.where(np.isfinite(rho), rho, 0.0), 0.0, max_rho)
+    rho[~np.asarray(same_block, dtype=bool)] = 0.0
     return rho
 
 
-def _row_mean(values: np.ndarray) -> np.ndarray:
-    """Mean of the finite values of each row; NaN for a row without any."""
+def _member_mean(values: np.ndarray) -> np.ndarray:
+    """Mean over axis 1 (the members) of the finite values; NaN where there
+    are none."""
     finite = np.isfinite(values)
     count = finite.sum(axis=1)
     total = np.where(finite, values, 0.0).sum(axis=1)
-    mean = np.full(len(values), np.nan)
-    mean[count > 0] = total[count > 0] / count[count > 0]
-    return mean
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(count > 0, total / count, np.nan)
 
 
-def block_means(
-    ratio: np.ndarray,
-    sigma: np.ndarray,
-    rho: np.ndarray,
-    blocks: np.ndarray,
-    usable: np.ndarray,
-    min_targets: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Generalised least squares mean of every block of at least
-    ``min_targets`` usable targets in every column, and its variance under
-    the chain (offsets excluded), as flat arrays of finite values."""
-    means, variances = [], []
-    first = np.flatnonzero(np.concatenate([[True], blocks[1:] != blocks[:-1]]))
-    last = np.concatenate([first[1:], [len(blocks)]])
-    for a, b in zip(first, last, strict=True):
-        rows = np.arange(a, b)[usable[a:b]]
-        if len(rows) < min_targets or not (np.diff(rows) == 1).all():
-            continue
-        chain = Chain(ratio[rows], sigma[rows], rho[rows[0] : rows[-1]])
-        cw, cc, _ = chain.sums(0, len(rows) - 1)
-        means.append(cw / cc)
-        variances.append(1 / cc)
-    if not means:
-        return np.zeros(0), np.zeros(0)
-    m = np.concatenate(means)
-    v = np.concatenate(variances)
-    ok = np.isfinite(m) & np.isfinite(v)
-    return m[ok], v[ok]
+def block_starts(blocks: np.ndarray) -> np.ndarray:
+    """Position of the first target of each block."""
+    blocks = np.asarray(blocks)
+    if len(blocks) == 0:
+        return np.zeros(0, dtype=np.intp)
+    return np.flatnonzero(np.concatenate([[True], blocks[1:] != blocks[:-1]]))
+
+
+def chain_statistics(
+    x: np.ndarray, sigma: np.ndarray, rho: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sufficient statistics of a Gauss-Markov chain along the first axis.
+
+    With S the covariance of the chain (standard deviations ``sigma``,
+    correlations ``rho`` between consecutive elements, first axis one
+    shorter), returns 1'S^-1 1, 1'S^-1 x, x'S^-1 x and log det(2 pi S), over
+    the first axis; the other axes broadcast. With an offset of variance tau2
+    shared by all the elements, the log-likelihood of x is
+
+        -1/2 [log det(2 pi S) + log(1 + tau2 cc) + ww - tau2 cw^2 / (1 + tau2 cc)]
+
+    (matrix determinant lemma and Sherman-Morrison formula), and the
+    generalised least squares mean is cw / cc, of variance 1 / cc + tau2.
+    """
+    x, sigma, rho = (np.asarray(a, dtype=float) for a in (x, sigma, rho))
+    inverse = 1 / sigma
+    u = x * inverse
+    scale = np.sqrt(1 - rho**2)
+    c = np.broadcast_to(inverse, np.broadcast_shapes(inverse.shape, u.shape)).copy()
+    w = np.broadcast_to(u, c.shape).copy()
+    c[1:] = (inverse[1:] - rho * inverse[:-1]) / scale
+    w[1:] = (u[1:] - rho * u[:-1]) / scale
+    log_det = np.log(2 * math.pi * sigma**2).sum(axis=0) + np.log1p(-(rho**2)).sum(axis=0)
+    return (c * c).sum(axis=0), (c * w).sum(axis=0), (w * w).sum(axis=0), log_det
+
+
+@dataclass(frozen=True)
+class VariancePrior:
+    """Scaled inverse chi-squared prior of variances: ``df`` degrees of freedom
+    and scale ``scale`` (a variance). With ``df`` infinite, all the mass is at
+    ``scale``."""
+
+    df: float
+    scale: float
+
+    def log_weights(self, grid: np.ndarray) -> np.ndarray:
+        """Log prior probability of each point of an evenly spaced grid of log
+        variances, normalised on the grid.
+
+        The density of u = log variance is proportional to
+        exp(-df / 2 x (u + scale x exp(-u))).
+        """
+        if math.isinf(self.df):
+            weights = np.full(len(grid), -math.inf)
+            weights[np.argmin(np.abs(grid - math.log(self.scale)))] = 0.0
+            return weights
+        log_density = -0.5 * self.df * (grid + self.scale * np.exp(-grid))
+        return log_density - special.logsumexp(log_density)
+
+    def median(self, grid: np.ndarray) -> float:
+        """Median of the prior on the grid."""
+        cumulative = np.cumsum(np.exp(self.log_weights(grid)))
+        return float(np.exp(grid[min(np.searchsorted(cumulative, 0.5), len(grid) - 1)]))
+
+
+def prior_objective(
+    theta: np.ndarray, loglik: np.ndarray, grid: np.ndarray, df: float | None = None
+) -> tuple[float, np.ndarray]:
+    """Minus the log marginal likelihood of blocks under a scaled inverse
+    chi-squared prior, and its gradient.
+
+    Args:
+        theta: (log df, log scale), or (log scale,) when ``df`` is given.
+        loglik: Log-likelihood of the data of each block (columns) at each log
+            variance of ``grid`` (rows).
+        grid: Evenly spaced log variances.
+        df: Fixed degrees of freedom, or None.
+
+    With ld the unnormalised log prior on the grid, q the prior and p_gb the
+    posterior of block b, the gradient is
+    -sum_b sum_g p_gb (dld_g - sum_h q_h dld_h): one pass over the grid,
+    instead of one per parameter for a numerical gradient.
+    """
+    prior_df = math.exp(theta[0]) if df is None else float(df)
+    scale = math.exp(theta[-1])
+    log_density = -0.5 * prior_df * (grid + scale * np.exp(-grid))
+    log_weights = log_density - special.logsumexp(log_density)
+    total = log_weights[:, np.newaxis] + loglik
+    top = total.max(axis=0)
+    density = np.exp(total - top)
+    sums = density.sum(axis=0)
+    mass = (density / sums).sum(axis=1)
+    weights = np.exp(log_weights)
+    derivatives = [-0.5 * prior_df * scale * np.exp(-grid)]
+    if df is None:
+        derivatives.insert(0, log_density)
+    gradient = [-(mass @ d - loglik.shape[1] * (weights @ d)) for d in derivatives]
+    return -float((np.log(sums) + top).sum()), np.array(gradient)
+
+
+def fit_variance_prior(
+    loglik: np.ndarray, grid: np.ndarray, df: float | None = None
+) -> VariancePrior:
+    """Prior of the variances of blocks that maximises the marginal likelihood
+    of their data, the likelihood of each block being integrated over the prior
+    on the grid (type II maximum likelihood, :func:`prior_objective`; Smyth
+    2004 for a scaled inverse chi-squared prior of variances).
+
+    Args:
+        loglik: Log-likelihood of the data of each block (columns) at each log
+            variance of ``grid`` (rows).
+        grid: Evenly spaced log variances.
+        df: Degrees of freedom of the prior, or None to estimate them;
+            ``math.inf`` fits one variance shared by all the blocks.
+    """
+    common = float(np.exp(grid[np.argmax(loglik.sum(axis=1))]))
+    if df is not None and math.isinf(df):
+        return VariancePrior(math.inf, common)
+    scale_bounds = (float(grid[0]), float(grid[-1]))
+    if df is None:
+        df_bounds = (math.log(PRIOR_DF_BOUNDS[0]), math.log(PRIOR_DF_BOUNDS[1]))
+        starts = [np.array([math.log(d), math.log(common)]) for d in (1.0, 10.0, 100.0)]
+        bounds = [df_bounds, scale_bounds]
+    else:
+        starts = [np.array([math.log(common)])]
+        bounds = [scale_bounds]
+    best = min(
+        (
+            optimize.minimize(
+                prior_objective,
+                start,
+                args=(loglik, grid, df),
+                jac=True,
+                method="L-BFGS-B",
+                bounds=bounds,
+            )
+            for start in starts
+        ),
+        key=lambda fit: fit.fun,
+    )
+    return VariancePrior(math.exp(best.x[0]) if df is None else float(df), math.exp(best.x[-1]))
+
+
+def posterior_variances(loglik: np.ndarray, grid: np.ndarray, prior: VariancePrior) -> np.ndarray:
+    """Posterior mean of the variance of each block (columns of ``loglik``)."""
+    log_post = prior.log_weights(grid)[:, np.newaxis] + loglik
+    log_post = log_post - special.logsumexp(log_post, axis=0)
+    return np.exp(special.logsumexp(log_post + grid[:, np.newaxis], axis=0))
+
+
+def _crossing(values: np.ndarray, level: float, grid: np.ndarray) -> np.ndarray:
+    """For each column of ``values`` (decreasing along the grid, in rows), the
+    grid value at which it falls to ``level``, interpolated linearly; the ends
+    of the grid when it does not cross; NaN for a column without values."""
+    below = values <= level
+    first = np.argmax(below, axis=0)
+    columns = np.arange(values.shape[1])
+    result = np.where(below.any(axis=0), grid[first], grid[-1])
+    inside = below.any(axis=0) & (first > 0)
+    high = values[first[inside] - 1, columns[inside]]
+    low = values[first[inside], columns[inside]]
+    share = (high - level) / (high - low)
+    before, after = grid[first[inside] - 1], grid[first[inside]]
+    result[inside] = before + share * (after - before)
+    result[np.isnan(values).all(axis=0)] = np.nan
+    return result
+
+
+@dataclass(frozen=True)
+class OffsetModel:
+    """Offsets of the blocks of targets (roughly, genes).
+
+    Attributes:
+        tau2: Variance of the offset of each target's block, in a PoN member.
+        rho: Correlation of the noise within blocks between each target and
+            the next one (0 between blocks).
+        spread: Mean of 1 / k^2 over the PoN members (k: noise factor), which
+            turns an offset variance into its share of the noise model's
+            variance of a sample of factor 1 (:func:`within_block_sd`).
+        block_tau2: Posterior mean of the offset variance of each block.
+        block_own: Maximum likelihood estimate of that variance from the block
+            alone (NaN without data).
+        block_fitted: Blocks that entered the estimate of the prior (autosomal,
+            with at least ``min_block_targets`` targets).
+        block_members: PoN members whose mean entered the estimate, per block.
+        block_outliers: PoN members left out of it as outliers, per block.
+        prior: Prior of the offset variances of blocks.
+        selection: Factor of the offset variances in the samples outside the
+            PoN.
+        selection_pairs: Block means of samples outside the PoN that entered
+            the estimate of that factor.
+    """
+
+    tau2: np.ndarray
+    rho: np.ndarray
+    spread: float
+    block_tau2: np.ndarray
+    block_own: np.ndarray
+    block_fitted: np.ndarray
+    block_members: np.ndarray
+    block_outliers: np.ndarray
+    prior: VariancePrior
+    selection: float
+    selection_pairs: int
 
 
 def fit_offsets(
     ratio: np.ndarray,
-    sd: np.ndarray,
+    unit_sd: np.ndarray,
+    factors: np.ndarray,
+    in_pon: np.ndarray,
     shrunk: np.ndarray,
     blocks: np.ndarray,
     usable: np.ndarray,
     config: SegmentConfig,
-) -> tuple[float, np.ndarray]:
-    """Variance tau2 of the offsets of blocks, and the correlation of the noise
-    within blocks, estimated together from the PoN members.
+) -> OffsetModel:
+    """Offset variance of every block, and the correlation of the noise within
+    blocks, estimated together from the PoN members.
 
     Args:
-        ratio: log2 ratios of the members (targets in rows).
-        sd: Their standard deviations from the noise model (offsets included).
+        ratio: log2 ratios (targets in rows, samples in columns).
+        unit_sd: Their standard deviations from the noise model, divided by
+            the noise factors (offsets included).
+        factors: Noise factor of each sample.
+        in_pon: PoN members.
         shrunk: Correlation of the members' z-scores between each target and
             the next one (:attr:`CorrelationModel.rho`).
         blocks: Block of each target.
-        usable: Targets that enter the estimate (the autosomal ones).
+        usable: Targets whose blocks may enter the estimate of the prior (the
+            autosomal ones).
         config: Parameters of the segmentation.
 
-    For a candidate tau2, the noise within blocks has standard deviations
-    :func:`within_block_sd` and correlations :func:`within_block_rho`. Under
-    that chain, the generalised least squares mean m of a block in a member
-    has variance v, and v + tau2 with the offset. tau2 is the value at which
-    the median of m^2 / (v + tau2), over the blocks of at least
-    ``config.min_block_targets`` targets and the members, equals the median
-    of chi-squared with one degree of freedom, so that a few blocks carrying
-    a CNV do not inflate it. 0 when the blocks vary no more than the chain
-    explains.
+    In member j, the log2 ratio of a target is the offset of its block, of
+    variance tau2_b, plus noise within the block of standard deviation k_j x
+    :func:`within_block_sd` and neighbour correlations
+    :func:`within_block_rho`, both of which depend on tau2_b. The block's
+    log2 ratios in a member are then Gaussian, of covariance S + tau2_b 11'
+    with S that of the chain, and their likelihood (:func:`chain_statistics`)
+    is computed on a grid of log variances of tau2_b, the chain being
+    recomputed at every point. The offset adds the same covariance to all
+    the pairs of targets of the block, whatever their distance, while that
+    of the chain decays with it: the pairs of distant targets of the block
+    tell the offset from the noise.
+
+    The offset variances of blocks get a scaled inverse chi-squared prior,
+    fitted by marginal likelihood over the blocks that have at least
+    ``min_block_targets`` autosomal targets (:func:`fit_variance_prior`), and
+    each block gets the posterior mean of its variance. A member whose
+    m^2 / (v + tau2_b) exceeds the 0.999 quantile of chi-squared (1 df) is
+    left out as an outlier (a CNV in a member, typically): first against a
+    robust estimate of each block (the median of m^2 / (v + tau2_b) over the
+    members matches that of chi-squared), then against the posterior mean,
+    until the outliers no longer change; m is the generalised least squares
+    mean of the block and v its variance under the chain. Blocks without any
+    member get the prior median.
+
+    The samples outside the PoN may have been left out for their larger
+    offsets: their offset variances are tau2_b times a factor, estimated on
+    their own means of the fitted blocks (:func:`fit_selection`).
+    """
+    in_pon = np.asarray(in_pon, dtype=bool)
+    n = len(blocks)
+    same = blocks[1:] == blocks[:-1]
+    starts = block_starts(blocks)
+    ends = np.append(starts[1:], n)
+    sizes = ends - starts
+    first_of = np.repeat(np.arange(len(starts)), sizes)
+    members = np.flatnonzero(in_pon)
+    k = factors[members]
+    unit = unit_sd[:, members]
+    sd = unit * k
+    spread = float(np.mean(1 / k**2)) if len(k) else 1.0
+    floor = config.min_within_sd
+    fitted = (
+        np.logical_and.reduceat(np.asarray(usable, dtype=bool), starts)
+        & (sizes >= config.min_block_targets)
+        if n
+        else np.zeros(0, dtype=bool)
+    )
+
+    def chain_rho(tau2_targets: np.ndarray) -> np.ndarray:
+        sigma = k * within_block_sd(unit, spread * tau2_targets[:, np.newaxis], floor)
+        return within_block_rho(shrunk, sd, sigma, tau2_targets[:-1], same, config.max_rho)
+
+    if n == 0 or len(members) == 0 or not fitted.any():
+        zero = np.zeros(n)
+        return OffsetModel(
+            tau2=zero,
+            rho=chain_rho(zero) if n else np.zeros(0),
+            spread=spread,
+            block_tau2=np.zeros(len(starts)),
+            block_own=np.full(len(starts), np.nan),
+            block_fitted=fitted,
+            block_members=np.zeros(len(starts), dtype=int),
+            block_outliers=np.zeros(len(starts), dtype=int),
+            prior=VariancePrior(math.inf, 0.0),
+            selection=1.0,
+            selection_pairs=0,
+        )
+
+    # Log-likelihood of each block's log2 ratios in each member on a grid of
+    # log offset variances; the chain is recomputed at every point.
+    x = ratio[:, members]
+    grid = np.arange(math.log(MIN_OFFSET_VARIANCE), math.log(MAX_OFFSET_VARIANCE), GRID_STEP)
+    points = np.exp(grid)
+    log_density = np.empty((len(grid), len(starts), len(members)))
+    standardised = np.empty_like(log_density)
+    for b, (a, z) in enumerate(zip(starts, ends, strict=True)):
+        step = max(1, GRID_CHUNK // ((z - a) * len(members)))
+        for chunk in range(0, len(grid), step):
+            tau2 = points[chunk : chunk + step]
+            sigma = k[:, np.newaxis] * within_block_sd(
+                unit[a:z, :, np.newaxis], spread * tau2, floor
+            )
+            rho = within_block_rho(
+                shrunk[a : z - 1],
+                sd[a:z],
+                sigma,
+                np.broadcast_to(tau2, (z - a - 1, len(tau2))),
+                np.ones(z - a - 1, dtype=bool),
+                config.max_rho,
+            )
+            cc, cw, ww, log_det = chain_statistics(
+                x[a:z, :, np.newaxis], sigma, rho[:, np.newaxis, :]
+            )
+            shrink = 1 + tau2 * cc
+            log_density[chunk : chunk + step, b] = (
+                -0.5 * (log_det + np.log(shrink) + ww - tau2 * cw**2 / shrink)
+            ).T
+            # The generalised least squares mean, over its standard deviation.
+            standardised[chunk : chunk + step, b] = (cw**2 / (cc * shrink)).T
+    present = np.isfinite(log_density).all(axis=0)
+    fine = np.arange(grid[0], grid[-1] + FINE_STEP / 2, FINE_STEP)
+    blocks_index = np.arange(len(starts))
+
+    def outliers_at(log_tau2: np.ndarray) -> np.ndarray:
+        nearest = np.clip(np.rint((log_tau2 - grid[0]) / GRID_STEP).astype(int), 0, len(grid) - 1)
+        return present & ~(standardised[nearest, blocks_index] <= OUTLIER_CHI2)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        robust = _crossing(
+            np.nanmedian(np.where(present, standardised, np.nan), axis=2), CHI2_1_MEDIAN, grid
+        )
+    outlier = outliers_at(np.nan_to_num(robust, nan=grid[0])) & np.isfinite(robust)[:, None]
+    df = config.offset_prior_df if fitted.sum() >= config.min_offset_blocks else math.inf
+    for _ in range(10):
+        keep = present & ~outlier
+        loglik = interpolate.CubicSpline(
+            grid, np.where(keep, log_density, 0.0).sum(axis=2), axis=0
+        )(fine)
+        prior = fit_variance_prior(loglik[:, fitted], fine, df)
+        posterior = posterior_variances(loglik, fine, prior)
+        posterior[~keep.any(axis=1)] = prior.median(fine)
+        updated = outliers_at(np.log(posterior))
+        if (updated == outlier).all():
+            break
+        outlier = updated
+    keep = present & ~outlier
+    own = np.where(keep.any(axis=1), np.exp(fine[np.argmax(loglik, axis=0)]), np.nan)
+    tau2 = posterior[first_of]
+    rho = chain_rho(tau2)
+
+    selection, pairs = 1.0, 0
+    others = np.flatnonzero(~in_pon)
+    if config.selection_correction and len(others):
+        # Generalised least squares means under the final chain: the noise
+        # model was not estimated on these samples, so its weights do not
+        # shrink their offsets.
+        mean = np.empty((int(fitted.sum()), len(others)))
+        variance = np.empty_like(mean)
+        for row, b in enumerate(np.flatnonzero(fitted)):
+            a, z = starts[b], ends[b]
+            sigma = factors[others] * within_block_sd(
+                unit_sd[a:z][:, others], spread * posterior[b], floor
+            )
+            cc, cw, _, _ = chain_statistics(
+                ratio[a:z][:, others], sigma, rho[a : z - 1, np.newaxis]
+            )
+            mean[row], variance[row] = cw / cc, 1 / cc
+        selection, pairs = fit_selection(
+            mean, variance, posterior[fitted], config.min_selection_pairs
+        )
+    return OffsetModel(
+        tau2=tau2,
+        rho=rho,
+        spread=spread,
+        block_tau2=posterior,
+        block_own=own,
+        block_fitted=fitted,
+        block_members=keep.sum(axis=1),
+        block_outliers=(present & ~keep).sum(axis=1),
+        prior=prior,
+        selection=selection,
+        selection_pairs=pairs,
+    )
+
+
+def fit_selection(
+    mean: np.ndarray, variance: np.ndarray, tau2: np.ndarray, min_pairs: int
+) -> tuple[float, int]:
+    """Factor gamma of the offset variances of the samples outside the PoN.
+
+    Args:
+        mean: Means m of blocks (rows) in those samples (columns).
+        variance: Their variances v under the chain, offsets excluded.
+        tau2: Offset variance of each block in the PoN members.
+        min_pairs: Fewest means needed; with fewer, gamma is 1.
+
+    The samples outside the PoN are those most likely to carry CNVs, and a
+    CNV of a whole block cannot be told from a large offset. So the means
+    beyond the 0.999 quantile of the members' model, m^2 / (v + tau2) >
+    OUTLIER_CHI2, are left out whatever gamma, and gamma maximises, in
+    [1, MAX_SELECTION], the likelihood of the other means under
+    m ~ N(0, v + gamma tau2) truncated at that bound. The bound does not
+    move with gamma: left out against the estimate itself, the CNVs would
+    raise gamma, which would then keep them in.
 
     Returns:
-        tau2, and the correlation of the noise between each target and the
-        next one within blocks (0 between blocks).
+        gamma, and the number of means it was estimated from.
     """
-    same = blocks[1:] == blocks[:-1]
+    t = np.broadcast_to(np.asarray(tau2, dtype=float)[:, np.newaxis], mean.shape)
+    present = np.isfinite(mean) & np.isfinite(variance) & (t > 0)
+    m2, v, t = mean[present] ** 2, variance[present], t[present]
+    bound = OUTLIER_CHI2 * (v + t)
+    keep = m2 <= bound
+    if keep.sum() < min_pairs:
+        return 1.0, int(keep.sum())
+    m2, v, t, bound = m2[keep], v[keep], t[keep], bound[keep]
 
-    def chain_of(tau2: float) -> tuple[np.ndarray, np.ndarray]:
-        sigma = within_block_sd(sd, tau2, config.min_within_sd)
-        return sigma, within_block_rho(shrunk, sd, sigma, tau2, same, config.max_rho)
+    def negative_loglik(gamma: float) -> float:
+        total = v + gamma * t
+        inside = special.erf(np.sqrt(bound / (2 * total)))
+        return float(np.sum(np.log(total) + m2 / total + 2 * np.log(inside)))
 
-    def excess(tau2: float) -> float:
-        sigma, rho = chain_of(tau2)
-        m, v = block_means(ratio, sigma, rho, blocks, usable, config.min_block_targets)
-        return float(np.median(m**2 / (v + tau2))) - CHI2_1_MEDIAN
-
-    m, _ = block_means(ratio, *chain_of(0.0), blocks, usable, config.min_block_targets)
-    if len(m) == 0 or excess(0.0) <= 0:
-        return 0.0, chain_of(0.0)[1]
-    high = float(np.median(m**2))
-    for _ in range(30):
-        if excess(high) <= 0:
-            break
-        high *= 4
-    tau2 = float(optimize.brentq(excess, 0.0, high, xtol=1e-8))
-    return tau2, chain_of(tau2)[1]
+    fit = optimize.minimize_scalar(negative_loglik, bounds=(1.0, MAX_SELECTION), method="bounded")
+    # The optimum on the bound: gamma = 1 exactly.
+    gamma = min((1.0, float(fit.x)), key=negative_loglik)
+    return gamma, int(keep.sum())
 
 
 # --- the run ------------------------------------------------------------------------
@@ -724,10 +1149,20 @@ class SegmentResult:
         rho: Correlation of the noise between each target and the next one
             within blocks (0 between blocks and chromosomes).
         blocks: Block of each target.
+        offsets: One row per block, with the columns of ``BLOCK_COLUMNS``:
+            its first and last targets, ``targets``, ``fitted`` (it entered
+            the estimate of the prior), ``members`` (PoN members whose mean
+            entered the estimate), ``outliers`` (members left out),
+            ``tau_own`` (standard deviation of the offsets from the block
+            alone, maximum likelihood) and ``tau`` (the one used: square root
+            of the posterior mean of the variance), for PoN members.
+        tau2: Offset variance of each target's block in a PoN member.
+        offset_prior: Prior of the offset variances of blocks.
+        selection: Factor of the offset variances in the samples outside the
+            PoN.
         typical_sd: Standard deviations of the noise within blocks of a
             typical sample, with which the penalty was calibrated.
         penalty: Penalty of a breakpoint (on the scale of -2 log likelihood).
-        offset_sd: Standard deviation tau of the offsets of blocks (log2).
     """
 
     segments: pd.DataFrame
@@ -735,9 +1170,12 @@ class SegmentResult:
     correlation: CorrelationModel
     rho: np.ndarray
     blocks: np.ndarray
+    offsets: pd.DataFrame
+    tau2: np.ndarray
+    offset_prior: VariancePrior
+    selection: float
     typical_sd: np.ndarray
     penalty: float
-    offset_sd: float
 
 
 def segment_run(
@@ -779,26 +1217,40 @@ def segment_run(
         )
 
     blocks = target_blocks(targets, config.block_gap)
-    tau2, rho = fit_offsets(
-        values[:, in_pon], sd[:, in_pon], correlation.rho, blocks, autosomal, config
+    unit = sd / factors
+    offsets = fit_offsets(values, unit, factors, in_pon, correlation.rho, blocks, autosomal, config)
+    rho = offsets.rho
+    # The noise within blocks scales with the noise factor; the offsets do not,
+    # and those of the samples outside the PoN may have their own factor.
+    sigma = factors * within_block_sd(
+        unit, offsets.spread * offsets.tau2[:, np.newaxis], config.min_within_sd
     )
-    sigma = within_block_sd(sd, tau2, config.min_within_sd)
+    tau2 = offsets.tau2[:, np.newaxis] * np.where(in_pon, 1.0, offsets.selection)
     pairs = correlation.pairs.assign(rho=rho[correlation.pairs["first"].to_numpy()])
     correlation = replace(correlation, pairs=pairs)
+    block_table = _block_table(offsets, blocks, targets)
+    fitted = block_table["fitted"].to_numpy(dtype=bool)
     log.info(
-        "Gene offsets: standard deviation %.3f (log2); %d blocks",
-        math.sqrt(tau2),
-        int(blocks[-1]) + 1 if len(blocks) else 0,
+        "Gene offsets: %d blocks (%d fitted); standard deviation %s (log2, median over the "
+        "fitted blocks); prior: %s degrees of freedom, standard deviation %.3f%s",
+        len(block_table),
+        int(fitted.sum()),
+        f"{np.median(block_table['tau'][fitted]):.3f}" if fitted.any() else "-",
+        f"{offsets.prior.df:.3g}",
+        math.sqrt(offsets.prior.scale),
+        f"; factor outside the PoN {offsets.selection:.2f} ({offsets.selection_pairs} block means)"
+        if config.selection_correction
+        else "",
     )
 
     chains = chromosome_blocks(chrom)
     # Standard deviations of a typical sample (factor 1): the penalty hardly
     # depends on a sample's factor, which scales the noise within blocks.
-    total = np.median(sd[:, in_pon] / factors[in_pon], axis=1)
+    total = np.median(unit[:, in_pon], axis=1)
     undefined = ~np.isfinite(total)
     if undefined.any():
         total[undefined] = np.max(total[~undefined]) if (~undefined).any() else 1.0
-    typical = within_block_sd(total, tau2, config.min_within_sd)
+    typical = within_block_sd(total, offsets.spread * offsets.tau2, config.min_within_sd)
     penalty = calibrate_penalty(
         typical,
         rho,
@@ -807,7 +1259,7 @@ def segment_run(
         simulations=config.simulations,
         seed=config.seed,
         blocks=blocks,
-        tau2=tau2,
+        tau2=offsets.tau2,
     )
     log.info(
         "Breakpoint penalty %.1f (alpha %g, %d simulated profiles)",
@@ -827,7 +1279,8 @@ def segment_run(
         usable = np.flatnonzero(np.isfinite(x).all(axis=0) & np.isfinite(s).all(axis=0))
         if len(usable) == 0:
             continue
-        chain = Chain(x[:, usable], s[:, usable], r, blocks[chain_rows], tau2)
+        t2 = tau2[chain_rows][:, usable]
+        chain = Chain(x[:, usable], s[:, usable], r, blocks[chain_rows], t2)
         partitions = optimal_partition(chain, penalty)
         for k, column in enumerate(usable):
             segments = partitions[k]
@@ -870,9 +1323,35 @@ def segment_run(
         correlation=correlation,
         rho=rho,
         blocks=blocks,
+        offsets=block_table,
+        tau2=offsets.tau2,
+        offset_prior=offsets.prior,
+        selection=offsets.selection,
         typical_sd=typical,
         penalty=penalty,
-        offset_sd=math.sqrt(tau2),
+    )
+
+
+def _block_table(offsets: OffsetModel, blocks: np.ndarray, targets: pd.DataFrame) -> pd.DataFrame:
+    """One row per block: its targets and the estimates of its offset variance."""
+    starts = block_starts(blocks)
+    lasts = np.append(starts[1:], len(blocks)) - 1
+    names = targets["name"].to_numpy()
+    return pd.DataFrame(
+        {
+            "chrom": targets["chrom"].to_numpy()[starts],
+            "start": targets["start"].to_numpy()[starts],
+            "end": targets["end"].to_numpy()[lasts],
+            "first_target": names[starts],
+            "last_target": names[lasts],
+            "targets": lasts - starts + 1,
+            "fitted": offsets.block_fitted,
+            "members": offsets.block_members,
+            "outliers": offsets.block_outliers,
+            "tau_own": np.sqrt(offsets.block_own),
+            "tau": np.sqrt(offsets.block_tau2),
+        },
+        columns=list(BLOCK_COLUMNS),
     )
 
 

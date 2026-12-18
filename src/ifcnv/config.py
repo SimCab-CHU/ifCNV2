@@ -240,6 +240,19 @@ class SegmentConfig:
             estimate of the offset variance.
         min_within_sd: Smallest share of a target's standard deviation that is
             left to the noise within its block once the offset is taken out.
+        offset_prior_df: Degrees of freedom of the prior of the offset variances
+            of blocks (scaled inverse chi-squared): None estimates them with
+            the scale, by marginal likelihood over the blocks; ``math.inf``
+            gives every block the same variance.
+        min_offset_blocks: With fewer blocks entering the estimate, every block
+            gets the same offset variance.
+        selection_correction: Estimate a factor of the offset variances for the
+            samples outside the PoN, which the selection of the PoN may have
+            left out for their larger offsets. Off by default: those samples
+            are also the ones that carry CNVs of whole genes, which the factor
+            cannot tell from offsets (``docs/design.md``, section 9).
+        min_selection_pairs: Fewest block means of samples outside the PoN with
+            which that factor is estimated; with fewer, it is 1.
     """
 
     alpha: float = 0.05
@@ -253,6 +266,10 @@ class SegmentConfig:
     block_gap: int = 100_000
     min_block_targets: int = 5
     min_within_sd: float = 0.5
+    offset_prior_df: float | None = None
+    min_offset_blocks: int = 3
+    selection_correction: bool = False
+    min_selection_pairs: int = 20
 
     def __post_init__(self) -> None:
         if not 0 < self.alpha < 1:
@@ -279,3 +296,9 @@ class SegmentConfig:
             raise InputError(f"min_block_targets must be >= 2, got {self.min_block_targets}")
         if not 0 < self.min_within_sd <= 1:
             raise InputError(f"min_within_sd must be in (0, 1], got {self.min_within_sd}")
+        if self.offset_prior_df is not None and not self.offset_prior_df > 0:
+            raise InputError(f"offset_prior_df must be > 0, got {self.offset_prior_df}")
+        if self.min_offset_blocks < 1:
+            raise InputError(f"min_offset_blocks must be >= 1, got {self.min_offset_blocks}")
+        if self.min_selection_pairs < 1:
+            raise InputError(f"min_selection_pairs must be >= 1, got {self.min_selection_pairs}")

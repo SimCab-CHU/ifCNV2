@@ -59,8 +59,10 @@ panel of normals, its noise factor and its number of breakpoints), `log2_ratio.t
 to the panel of normals), `noise_targets.tsv` (noise of each target),
 `z_score.tsv` (log2 ratios divided by their standard deviation),
 `correlation.tsv` (correlation between neighbouring targets: of their z-scores, and of the noise within genes),
-`segments.tsv` (runs of consecutive targets that share one log2 ratio, with
-its standard error, gene offsets included, and t-statistic) and `provenance_call.json`. A count matrix written by ifCNV 0.2 (option `-rm`) has
+`offsets.tsv` (standard deviation of the offset of each gene, by which a whole
+gene moves from sample to sample without a CNV), `segments.tsv` (runs of
+consecutive targets that share one log2 ratio, with its standard error, gene
+offsets included, and t-statistic) and `provenance_call.json`. A count matrix written by ifCNV 0.2 (option `-rm`) has
 no coordinates: give the BED file it was made from with `-b`.
 
 ## Development

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -203,7 +204,7 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
             "Analyse the count matrix of one run. This development version stops after "
             "the segmentation: it writes qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, "
             "pon.tsv, log2_ratio.tsv, noise_targets.tsv, z_score.tsv, correlation.tsv, "
-            "segments.tsv and provenance_call.json."
+            "offsets.tsv, segments.tsv and provenance_call.json."
         ),
     )
     parser.add_argument(
@@ -389,6 +390,7 @@ def run_call(args: argparse.Namespace) -> int:
         first=lambda table: names[table["first"]], second=lambda table: names[table["second"]]
     )
     pairs.to_csv(output / "correlation.tsv", sep="\t", index=False, float_format="%.4g")
+    segmentation.offsets.to_csv(output / "offsets.tsv", sep="\t", index=False, float_format="%.4g")
     segmentation.segments.to_csv(
         output / "segments.tsv", sep="\t", index=False, float_format="%.4g"
     )
@@ -418,7 +420,9 @@ def run_call(args: argparse.Namespace) -> int:
             }
             for row in segmentation.correlation.classes.to_dict("records")
         ],
-        "gene_offset_sd": round(segmentation.offset_sd, 4),
+        "offset_prior_df": round(segmentation.offset_prior.df, 3),
+        "offset_prior_sd": round(math.sqrt(segmentation.offset_prior.scale), 4),
+        "offset_factor_outside_pon": round(segmentation.selection, 3),
         "breakpoint_penalty": round(segmentation.penalty, 3),
         "pon_members_with_breakpoints": int(
             (segmentation.samples["breakpoints"][pon.samples["in_pon"]] > 0).sum()

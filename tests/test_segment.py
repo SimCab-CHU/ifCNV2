@@ -7,25 +7,35 @@ import numpy as np
 import pandas as pd
 import pytest
 from runfactory import Cnv, simulate_depth, simulate_targets
+from scipy import optimize, stats
 
 from ifcnv.config import SegmentConfig
 from ifcnv.errors import InputError
 from ifcnv.noise import fit_noise
 from ifcnv.pon import select_pon
 from ifcnv.segment import (
+    BLOCK_COLUMNS,
     Chain,
+    VariancePrior,
     calibrate_penalty,
+    chain_statistics,
     critical_penalties,
     distance_classes,
     effective_targets,
     fit_correlation,
     fit_offsets,
+    fit_selection,
+    fit_variance_prior,
     neighbour_gaps,
     null_profiles,
     optimal_partition,
     pair_correlations,
+    posterior_variances,
+    prior_objective,
     segment_run,
     target_blocks,
+    within_block_rho,
+    within_block_sd,
 )
 from ifcnv.targets import make_targets
 
@@ -62,7 +72,8 @@ def test_chain_sums_are_generalised_least_squares():
 
 def segment_covariance(sigma, rho, blocks, tau2, first, last):
     """Covariance of a segment cut into parts by blocks, each part with its own
-    offset of variance tau2 when the segment spans several blocks."""
+    offset, of its block's variance tau2 (one value per target), when the
+    segment spans several blocks."""
     rows = np.arange(first, last + 1)
     cut = np.where(blocks[1:] == blocks[:-1], rho, 0.0)
     covariance = np.zeros((len(rows), len(rows)))
@@ -72,27 +83,30 @@ def segment_covariance(sigma, rho, blocks, tau2, first, last):
         inner = rows[part]
         block = markov_covariance(sigma[inner], cut[inner[0] : inner[-1]])
         if len(np.unique(labels)) > 1:
-            block = block + tau2
+            block = block + tau2[inner[0]]
         covariance[np.ix_(part, part)] = block
     return covariance
 
 
-def test_block_chain_costs_are_generalised_least_squares():
+@pytest.mark.parametrize("per_column", [False, True])
+def test_block_chain_costs_are_generalised_least_squares(per_column):
     rng = np.random.default_rng(12)
     n = 9
     sigma = rng.uniform(0.1, 0.4, n)
     rho = rng.uniform(0, 0.9, n - 1)
     blocks = np.array([0, 0, 0, 1, 1, 2, 2, 2, 2])
-    tau2 = 0.03
+    tau2 = np.array([0.03, 0.01, 0.08])[blocks]
+    factor = np.array([1.0, 2.0, 0.5]) if per_column else np.ones(3)
     x = rng.normal(0, 0.3, (n, 3))
-    chain = Chain(x, sigma, rho, blocks, tau2)
+    chain = Chain(x, sigma, rho, blocks, tau2[:, np.newaxis] * factor if per_column else tau2)
     for first, last in [(0, 8), (1, 4), (2, 3), (4, 7), (5, 8), (6, 6)]:
-        covariance = segment_covariance(sigma, rho, blocks, tau2, first, last)
-        precision = np.linalg.inv(covariance)
-        ones = np.ones(last - first + 1)
         spans = len(np.unique(blocks[first : last + 1])) > 1
         level, variance = chain.level(first, last)
         for column in range(3):
+            t2 = tau2 * factor[column]
+            covariance = segment_covariance(sigma, rho, blocks, t2, first, last)
+            precision = np.linalg.inv(covariance)
+            ones = np.ones(last - first + 1)
             segment = x[first : last + 1, column]
             d = ones @ precision @ segment / (ones @ precision @ ones)
             cost = (segment - d) @ precision @ (segment - d)
@@ -100,7 +114,7 @@ def test_block_chain_costs_are_generalised_least_squares():
             assert chain.costs_starting_at(first)[last - first, column] == pytest.approx(cost)
             assert level[column] == pytest.approx(d)
             # Within one block, the level carries the block's offset.
-            expected = 1 / (ones @ precision @ ones) + (0 if spans else tau2)
+            expected = 1 / (ones @ precision @ ones) + (0 if spans else t2[first])
             assert variance[column] == pytest.approx(expected)
     # Without offsets, a chain cut between blocks is the chain with rho = 0 there.
     cut = np.where(blocks[1:] == blocks[:-1], rho, 0.0)
@@ -180,6 +194,17 @@ def test_calibrated_penalty_controls_false_breakpoints(tau):
         chain = Chain(profiles, sigma[rows], r, b, tau**2)
         any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, penalty)])
     assert 0.06 < any_breakpoint.mean() < 0.14
+
+
+def test_null_profiles_offsets_per_block():
+    rng = np.random.default_rng(20)
+    blocks = np.repeat([0, 1], [3, 4])
+    tau = np.array([0.1, 0.3])[blocks]
+    profiles = null_profiles(np.full(7, 0.05), np.zeros(6), 20_000, rng, blocks, tau)
+    covariance = np.cov(profiles)
+    assert covariance[0, 2] == pytest.approx(0.01, abs=0.002)
+    assert covariance[3, 6] == pytest.approx(0.09, abs=0.006)
+    assert covariance[2, 3] == pytest.approx(0, abs=0.003)
 
 
 def test_penalty_depends_on_targets_alpha_and_correlation_not_scale():
@@ -304,28 +329,219 @@ def test_target_blocks():
     np.testing.assert_array_equal(target_blocks(targets, 100_000), [0, 0, 1, 1, 2, 2])
 
 
+def offset_members(taus, per_block, m, seed, factors=None, rho=0.5, sigma=0.2):
+    """log2 ratios of m members: an offset per block, of standard deviation
+    taus[b], plus noise within blocks scaled by each member's factor; and the
+    noise model's view of them (standard deviation for a factor of 1, and the
+    correlation of the z-scores between neighbours)."""
+    rng = np.random.default_rng(seed)
+    taus = np.asarray(taus, dtype=float)
+    blocks = np.repeat(np.arange(len(taus)), per_block)
+    n = len(blocks)
+    factors = np.ones(m) if factors is None else np.asarray(factors, dtype=float)
+    within = np.where(np.diff(blocks) == 0, rho, 0.0)
+    noise = null_profiles(np.full(n, sigma), within, m, rng, blocks) * factors
+    ratio = noise + taus[blocks, np.newaxis] * rng.standard_normal((len(taus), m))[blocks]
+    spread = np.mean(1 / factors**2)
+    unit = np.sqrt(sigma**2 + spread * taus[blocks] ** 2)
+    unit_sd = np.broadcast_to(unit[:, np.newaxis], (n, m)).copy()
+    pair_tau2 = taus[blocks[:-1]] ** 2
+    shrunk = np.where(
+        np.diff(blocks) == 0, (rho * sigma**2 + spread * pair_tau2) / (unit[:-1] * unit[1:]), 0.0
+    )
+    return ratio, unit_sd, factors, shrunk, blocks
+
+
 @pytest.mark.parametrize("tau", [0.0, 0.1])
-def test_fit_offsets_recovers_tau_and_rho(tau):
-    rng = np.random.default_rng(10)
-    n_blocks, per_block, m = 30, 20, 40
-    n = n_blocks * per_block
-    blocks = np.repeat(np.arange(n_blocks), per_block)
-    sigma = np.full(n, 0.2)
-    rho = np.where(np.diff(blocks) == 0, 0.5, 0.0)
-    ratio = null_profiles(sigma, rho, m, rng, blocks, tau)
-    sd = np.full((n, m), math.sqrt(0.2**2 + tau**2))
-    # Correlation of the z-scores: the offsets add to that of the noise.
-    shrunk = np.where(np.diff(blocks) == 0, (0.5 * 0.2**2 + tau**2) / sd[0, 0] ** 2, 0.0)
-    tau2, within = fit_offsets(ratio, sd, shrunk, blocks, np.ones(n, dtype=bool), SegmentConfig())
-    assert math.sqrt(tau2) == pytest.approx(tau, abs=0.03)
-    assert np.median(within[np.diff(blocks) == 0]) == pytest.approx(0.5, abs=0.07)
-    assert (within[np.diff(blocks) != 0] == 0).all()
+@pytest.mark.parametrize("varied_factors", [False, True])
+def test_fit_offsets_recovers_tau_and_rho(tau, varied_factors):
+    m = 40
+    factors = np.linspace(0.7, 1.4, m) if varied_factors else None
+    ratio, unit_sd, factors, shrunk, blocks = offset_members(
+        np.full(30, tau), 20, m, seed=10, factors=factors
+    )
+    n = len(blocks)
+    model = fit_offsets(
+        ratio, unit_sd, factors, np.ones(m, dtype=bool), shrunk, blocks,
+        np.ones(n, dtype=bool), SegmentConfig(),
+    )  # fmt: skip
+    assert model.spread == pytest.approx(np.mean(1 / factors**2))
+    assert math.sqrt(np.median(model.block_tau2)) == pytest.approx(tau, abs=0.02)
+    assert model.tau2.shape == (n,)
+    same = np.diff(blocks) == 0
+    assert np.median(model.rho[same]) == pytest.approx(0.5, abs=0.07)
+    assert (model.rho[~same] == 0).all()
+    assert model.block_fitted.all()
+    # Outliers at the 0.001 level: about one false one in 1200 block means.
+    assert model.block_outliers.sum() <= 3
+    assert (model.block_members + model.block_outliers == m).all()
+    if tau:
+        # Every block has the same variance: the prior is (nearly) a point mass.
+        assert model.prior.df > 50
+        assert np.std(np.sqrt(model.block_tau2)) < 0.005
 
 
-def test_within_block_sd_has_a_floor():
-    from ifcnv.segment import within_block_sd
+def test_fit_offsets_moderates_the_variances_of_blocks():
+    taus = np.tile([0.05, 0.2], 15)
+    ratio, unit_sd, factors, shrunk, blocks = offset_members(taus, 20, 30, seed=11)
+    m = ratio.shape[1]
+    model = fit_offsets(
+        ratio, unit_sd, factors, np.ones(m, dtype=bool), shrunk, blocks,
+        np.ones(len(blocks), dtype=bool), SegmentConfig(),
+    )  # fmt: skip
+    estimate = np.sqrt(model.block_tau2)
+    assert np.median(estimate[taus == 0.05]) == pytest.approx(0.05, abs=0.02)
+    assert np.median(estimate[taus == 0.2]) == pytest.approx(0.2, abs=0.04)
+    # Each block is moved towards the others, less than half way.
+    own = np.sqrt(model.block_own)
+    assert np.mean(np.abs(np.log(estimate / taus))) < np.mean(np.abs(np.log(own / taus)))
+    assert model.prior.df < 20
+    common = fit_offsets(
+        ratio, unit_sd, factors, np.ones(m, dtype=bool), shrunk, blocks,
+        np.ones(len(blocks), dtype=bool), SegmentConfig(offset_prior_df=math.inf),
+    )  # fmt: skip
+    assert np.ptp(common.block_tau2) == 0
+    assert math.isinf(common.prior.df)
 
+
+def test_fit_offsets_leaves_out_a_deletion_in_a_member():
+    ratio, unit_sd, factors, shrunk, blocks = offset_members(np.full(10, 0.05), 20, 25, seed=12)
+    ratio[blocks == 3, 7] -= 1.0
+    m = ratio.shape[1]
+    model = fit_offsets(
+        ratio, unit_sd, factors, np.ones(m, dtype=bool), shrunk, blocks,
+        np.ones(len(blocks), dtype=bool), SegmentConfig(),
+    )  # fmt: skip
+    assert model.block_outliers.tolist() == [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    assert model.block_members[3] == m - 1
+    assert math.sqrt(model.block_tau2[3]) < 0.08
+
+
+def test_fit_offsets_selection_factor():
+    # The members have offsets of 0.08, the other samples of 0.16: factor 4,
+    # estimated from 40 x 30 block means (about 7 % of standard error).
+    taus = np.full(40, 0.08)
+    ratio, unit_sd, factors, shrunk, blocks = offset_members(taus, 15, 30, seed=13)
+    others, *_ = offset_members(2 * taus, 15, 30, seed=14)
+    ratio = np.hstack([ratio, others])
+    unit_sd = np.hstack([unit_sd, unit_sd])
+    factors = np.ones(60)
+    in_pon = np.arange(60) < 30
+    usable = np.ones(len(blocks), dtype=bool)
+    on = SegmentConfig(selection_correction=True)
+    model = fit_offsets(ratio, unit_sd, factors, in_pon, shrunk, blocks, usable, on)
+    assert model.selection == pytest.approx(4, rel=0.25)
+    # Beyond the members' 0.999 bound: |m| > 3.29 sd under the members' model,
+    # about 1.7 sd under the others' (about 9 % of the means).
+    assert 1050 <= model.selection_pairs <= 1200
+    default = fit_offsets(ratio, unit_sd, factors, in_pon, shrunk, blocks, usable, SegmentConfig())
+    assert (default.selection, default.selection_pairs) == (1, 0)
+
+
+def test_fit_offsets_without_blocks_to_fit():
+    ratio, unit_sd, factors, shrunk, blocks = offset_members(np.full(4, 0.1), 3, 10, seed=15)
+    model = fit_offsets(
+        ratio, unit_sd, factors, np.ones(10, dtype=bool), shrunk, blocks,
+        np.ones(len(blocks), dtype=bool), SegmentConfig(),
+    )  # fmt: skip
+    assert not model.block_fitted.any()
+    assert (model.tau2 == 0).all()
+    assert model.selection == 1
+
+
+def test_fit_selection():
+    rng = np.random.default_rng(16)
+    tau2 = np.full(40, 0.01)
+    variance = np.full((40, 10), 0.002)
+    mean = rng.normal(0, np.sqrt(variance + 2.5 * tau2[:, np.newaxis]))
+    gamma, pairs = fit_selection(mean, variance, tau2, min_pairs=20)
+    assert gamma == pytest.approx(2.5, rel=0.2)
+    # Means beyond the members' 0.999 bound are left out: here, about 3 %.
+    assert 380 <= pairs < 400
+    # CNVs of whole blocks in a quarter of the means do not move gamma much.
+    cnv = mean.copy()
+    cnv[:, :3] -= 1.0
+    cnv[:10, 3] += 0.58
+    assert fit_selection(cnv, variance, tau2, 20) == pytest.approx((gamma, pairs - 130), rel=0.15)
+    # Smaller offsets than the members' give 1; too few means give 1.
+    small = rng.normal(0, np.sqrt(variance + 0.3 * tau2[:, np.newaxis]))
+    assert fit_selection(small, variance, tau2, 20) == (1.0, 400)
+    assert fit_selection(mean[:2, :5], variance[:2, :5], tau2[:2], 20) == (1.0, 10)
+
+
+def test_fit_variance_prior_and_posterior():
+    rng = np.random.default_rng(17)
+    grid = np.arange(math.log(1e-5), math.log(1.0), 0.01)
+    # Variances of 200 blocks from a scaled inverse chi-squared prior (df 8,
+    # scale 0.01), each observed through 10 values of known extra variance.
+    true = 8 * 0.01 / rng.chisquare(8, 200)
+    values = rng.normal(0, np.sqrt(true + 0.001)[:, np.newaxis], (200, 10))
+    total = np.exp(grid)[:, np.newaxis, np.newaxis] + 0.001
+    loglik = -0.5 * (np.log(total) + values[np.newaxis] ** 2 / total).sum(axis=2)
+    prior = fit_variance_prior(loglik, grid)
+    assert prior.df == pytest.approx(8, rel=0.5)
+    assert prior.scale == pytest.approx(0.01, rel=0.25)
+    posterior = posterior_variances(loglik, grid, prior)
+    own = np.exp(grid[np.argmax(loglik, axis=0)])
+    # Moderated variances are closer to the truth than each block's own estimate.
+    assert np.mean(np.log(posterior / true) ** 2) < np.mean(np.log(own / true) ** 2)
+    # The analytic gradient of the marginal likelihood matches finite differences.
+    for theta, df in (([math.log(8), math.log(0.01)], None), ([math.log(0.02)], 5.0)):
+        theta = np.array(theta)
+        numerical = optimize.approx_fprime(
+            theta, lambda x, df=df: prior_objective(x, loglik, grid, df)[0], 1e-6
+        )
+        np.testing.assert_allclose(
+            prior_objective(theta, loglik, grid, df)[1], numerical, rtol=1e-3
+        )
+    common = fit_variance_prior(loglik, grid, df=math.inf)
+    assert math.isinf(common.df)
+    assert posterior_variances(loglik, grid, common) == pytest.approx(common.scale, rel=0.02)
+    assert VariancePrior(4.0, 0.01).median(grid) == pytest.approx(
+        4 * 0.01 / 3.3567,
+        rel=0.02,  # median of chi-squared with 4 df: 3.3567
+    )
+
+
+def test_chain_statistics_match_the_dense_covariance():
+    rng = np.random.default_rng(18)
+    sigma = rng.uniform(0.1, 0.4, 7)
+    rho = rng.uniform(0, 0.9, 6)
+    x = rng.normal(0, 0.3, 7)
+    cov = markov_covariance(sigma, rho)
+    inverse, ones = np.linalg.inv(cov), np.ones(7)
+    cc, cw, ww, log_det = chain_statistics(x, sigma, rho)
+    assert cc == pytest.approx(ones @ inverse @ ones)
+    assert cw == pytest.approx(ones @ inverse @ x)
+    assert ww == pytest.approx(x @ inverse @ x)
+    assert log_det == pytest.approx(np.linalg.slogdet(2 * math.pi * cov)[1])
+    # With an offset shared by the whole chain: the multivariate normal density.
+    tau2 = 0.02
+    shrink = 1 + tau2 * cc
+    loglik = -0.5 * (log_det + math.log(shrink) + ww - tau2 * cw**2 / shrink)
+    assert loglik == pytest.approx(stats.multivariate_normal(np.zeros(7), cov + tau2).logpdf(x))
+    # Further axes broadcast.
+    two = chain_statistics(np.column_stack([x, 2 * x]), sigma[:, np.newaxis], rho[:, np.newaxis])
+    np.testing.assert_allclose(two[0], [cc, cc])
+    np.testing.assert_allclose(two[1], [cw, 2 * cw])
+    np.testing.assert_allclose(two[2], [ww, 4 * ww])
+
+
+def test_within_block_sd_and_rho():
     np.testing.assert_allclose(within_block_sd(np.array([0.5, 0.2]), 0.09, 0.5), [0.4, 0.1])
+    rng = np.random.default_rng(19)
+    sd = rng.uniform(0.2, 0.3, (6, 4))
+    shrunk = rng.uniform(0.3, 0.8, 5)
+    same = np.array([True, True, False, True, True])
+    grid = np.array([0.0, 0.01, 0.03])
+    sigma = within_block_sd(sd[..., np.newaxis], grid, 0.5)
+    on_grid = within_block_rho(shrunk, sd, sigma, np.broadcast_to(grid, (5, 3)), same, 0.98)
+    for g, t in enumerate(grid):
+        one = within_block_rho(shrunk, sd, sigma[..., g], np.full(5, t), same, 0.98)
+        np.testing.assert_allclose(on_grid[:, g], one)
+    assert (on_grid[~same] == 0).all()
+    # More offset variance leaves less correlation to the noise.
+    assert (np.diff(on_grid[same], axis=1) <= 0).all()
 
 
 def correlated_run(cnvs, seed=0):
@@ -383,7 +599,12 @@ def test_segment_run_with_gene_offsets():
     noise = fit_noise(pon.log2_ratio, depth, targets, pon)
     result = segment_run(pon.log2_ratio, noise, targets, pon, SegmentConfig(simulations=500))
     np.testing.assert_array_equal(result.blocks, genes)
-    assert result.offset_sd == pytest.approx(0.1, abs=0.03)
+    assert result.offsets.columns.tolist() == list(BLOCK_COLUMNS)
+    assert len(result.offsets) == 12
+    assert result.offsets["fitted"].all()
+    assert result.offsets["tau"].median() == pytest.approx(0.1, abs=0.03)
+    assert result.tau2.shape == (len(targets),)
+    assert result.selection >= 1
     same = np.diff(genes) == 0
     assert np.median(result.rho[same]) == pytest.approx(0.6, abs=0.1)
     assert (result.rho[~same] == 0).all()
@@ -393,8 +614,12 @@ def test_segment_run_with_gene_offsets():
     whole = result.segments[result.segments["targets"] == 60]
     assert len(whole) > 0.8 * 6 * 40
     assert whole["t"].std() == pytest.approx(1, abs=0.25)
-    # A segment over two genes: its variance has the offsets of both.
-    assert (whole["se"] > 0.1 / math.sqrt(2)).all()
+    # A segment over two genes: its variance has the offsets of both, at least
+    # 1 / (1 / tau1^2 + 1 / tau2^2).
+    tau = result.offsets["tau"].to_numpy().reshape(6, 2)
+    bound = np.sqrt(1 / (1 / tau[:, 0] ** 2 + 1 / tau[:, 1] ** 2))
+    chromosome = whole["chrom"].str.removeprefix("chr").astype(int).to_numpy() - 1
+    assert (whole["se"].to_numpy() >= bound[chromosome] * (1 - 1e-9)).all()
 
 
 def test_segment_config_validation():
@@ -413,3 +638,9 @@ def test_segment_config_validation():
         SegmentConfig(block_gap=0)
     with pytest.raises(InputError, match="min_within_sd"):
         SegmentConfig(min_within_sd=0)
+    with pytest.raises(InputError, match="offset_prior_df"):
+        SegmentConfig(offset_prior_df=0)
+    with pytest.raises(InputError, match="min_offset_blocks"):
+        SegmentConfig(min_offset_blocks=0)
+    with pytest.raises(InputError, match="min_selection_pairs"):
+        SegmentConfig(min_selection_pairs=0)
