@@ -12,7 +12,7 @@ samples whose coverage looks normal, and the other samples are compared with the
 
 | Stage | State |
 |---|---|
-| Target table (BED) and fragment counts (BAM/CRAM) | in progress |
+| Target table (BED) and fragment counts (BAM/CRAM) | done |
 | Quality control and normalisation | planned |
 | Intra-run panel of normals (multivariate Isolation Forest) | planned |
 | Noise model | planned |
@@ -32,6 +32,19 @@ git clone https://github.com/SimCab-CHU/ifCNV2.git
 cd ifCNV2
 python -m pip install .
 ```
+
+## Usage
+
+Count fragments per target in indexed BAM or CRAM files:
+
+```bash
+ifcnv count -i bams/ -b panel.bed -o run42/
+```
+
+This writes `run42/counts.tsv` (one row per target, one column per sample),
+`run42/count_stats.tsv` (read statistics per sample) and
+`run42/provenance_count.json`. Run `ifcnv count -h` for the options (mapping
+quality, duplicates, CRAM reference, parallel processes).
 
 ## Development
 

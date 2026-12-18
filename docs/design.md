@@ -38,7 +38,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 
 | Stage | Module | State |
 |---|---|---|
-| 0. Targets and counts | `targets`, `counts`, `bamcount` | in progress |
+| 0. Targets and counts | `targets`, `counts`, `bamcount` | done (section 5) |
 | 1. Quality control and normalisation | `qc`, `normalize` | planned |
 | 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | planned |
 | 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | planned |
@@ -62,6 +62,83 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
   (`ci/minimum-constraints.txt`). Warnings fail the tests, so that deprecations
   are seen before they become errors.
 
+## 5. Targets and counts (stage 0)
+
+### Target table
+
+- BED intervals are 0-based with the end excluded [13]. Only the first four
+  columns are read. A target without a name is named `chrom:start-end` with a
+  1-based start, as genome browsers display it.
+- Targets are sorted in genomic order (1 to 22, X, Y, M, then other contigs,
+  with or without the `chr` prefix), because stage 4 looks for runs of
+  consecutive targets. ifCNV 0.2 kept the order of the count matrix.
+- The region of a target (gene, exon...) is one field of its name
+  (`--region-sep`, `--region-field`; by default the text before the first `_`),
+  compared exactly. ifCNV 0.2 matched regions as name prefixes, which made
+  `13q13-BRCA2-E2` include `E20` to `E29` (section 1).
+- Two targets may share a name (gene-level BED files repeat gene names); two
+  targets may not share an interval.
+
+### Fragment counting (`ifcnv count`)
+
+- BAM and CRAM files are read with pysam, which wraps HTSlib [11, 12]. Each file
+  needs an index. Before any counting, every file is checked: index, contig
+  names (with a hint when they differ from the BED file by the `chr` prefix),
+  and sample name. CRAM files need the reference genome (`--reference`).
+- The unit is the fragment: a read pair is counted once per target, whichever
+  of its mates overlap the target. Both mates sample the same DNA molecule, so
+  counting reads would count one molecule once or twice depending on how its
+  mates fall on the target.
+- Reads that are unmapped, secondary, supplementary or failed quality checks
+  (SAM flags 0x4, 0x100, 0x800, 0x200 [14]) are never counted.
+- Mapping quality: MAPQ is -10 log10 of the probability that the mapping
+  position is wrong [14], so the default `--min-mapq 20` drops reads placed with
+  a probability of error above 1 %. Targets in duplicated regions of the genome
+  lose reads; they are then caught by the count filter of stage 1, rather than
+  called from misplaced reads. `--min-mapq 0` counts every alignment, as bedtools
+  multicov (used by ifCNV 0.2) does by default [15].
+- Duplicates (flag 0x400) are left out by default. Picard MarkDuplicates marks
+  as duplicates the reads or pairs that share their 5' positions and
+  orientation [16]; every read of an amplicon starts at a primer, so marking
+  flags most of an amplicon library. `--include-duplicates` counts them, and
+  `ifcnv count` warns when more than half of the primary reads of a sample are
+  flagged.
+- `--assign overlap` (default) counts a fragment in every target it overlaps, as
+  bedtools multicov counts a read in every interval it overlaps [15].
+  `--assign best` counts it once, in the target it overlaps most (the leftmost
+  on ties), for tiled amplicons whose overlaps would otherwise share fragments.
+- Targets less than 1 kb apart are read in one pass, and overlapping targets
+  always share one. A pair whose mates fall in two passes is counted in each
+  pass where it overlaps a target.
+- Files are counted in parallel processes started with the `spawn` method:
+  forking a process that runs threads can deadlock the child [17].
+- Outputs: `counts.tsv` (coordinates, name, one column per sample),
+  `count_stats.tsv` (per sample: reads seen near the targets, reads left out
+  for each reason, reads overlapping a target, fragments counted, fraction of
+  primary reads flagged as duplicates) and `provenance_count.json`.
+
+### Count matrices
+
+- ifCNV 2 matrices start with `chrom`, `start`, `end`, `name`; given a BED
+  file, they are matched to it by coordinates.
+- ifCNV 0.2 matrices (option `-rm`, target names in the first column) are read
+  with the BED file they were made from and matched by name; the names must
+  then be unique in both.
+- Targets present on one side only are left out with a warning.
+- Not supported: the per-BAM bedtools multicov files of ifCNV 0.2 option `-wC`.
+  Count the BAM files again, or give a count matrix.
+
+### ifCNV 0.2 options for this stage
+
+| ifCNV 0.2 | ifCNV 2 |
+|---|---|
+| `-i` folder of BAM files | `ifcnv count -i`: files and/or folders, BAM or CRAM |
+| `-b` | `-b` |
+| `-o` | `-o`, an output directory |
+| `-rm` (write the reads matrix) | always written: `counts.tsv` |
+| `-s` (read a reads matrix) | `ifcnv call -c` (stage 1) |
+| `-wC` (bedtools multicov files) | not supported |
+
 ## References
 
 1. Cabello-Aguilar S *et al.* ifCNV: A novel isolation-forest-based package to
@@ -84,3 +161,16 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 8. PEP 621, Storing project metadata in pyproject.toml. <https://peps.python.org/pep-0621/>
 9. PEP 503, Simple Repository API (name normalisation). <https://peps.python.org/pep-0503/>
 10. PEP 8, Style Guide for Python Code. <https://peps.python.org/pep-0008/>
+11. Li H, Handsaker B, Wysoker A *et al.* The Sequence Alignment/Map format and
+    SAMtools. *Bioinformatics* 2009;25:2078-2079.
+    [doi:10.1093/bioinformatics/btp352](https://doi.org/10.1093/bioinformatics/btp352)
+12. Bonfield JK, Marshall J, Danecek P *et al.* HTSlib: C library for
+    reading/writing high-throughput sequencing data. *GigaScience* 2021;10:giab007.
+    [doi:10.1093/gigascience/giab007](https://doi.org/10.1093/gigascience/giab007)
+13. UCSC Genome Browser, BED format. <https://genome.ucsc.edu/FAQ/FAQformat.html#format1>
+14. Sequence Alignment/Map format specification (SAMv1), sections 1.4 (FLAG,
+    MAPQ). <https://samtools.github.io/hts-specs/SAMv1.pdf>
+15. bedtools multicov documentation. <https://bedtools.readthedocs.io/en/latest/content/tools/multicov.html>
+16. Picard MarkDuplicates documentation. <https://broadinstitute.github.io/picard/command-line-overview.html#MarkDuplicates>
+17. Python documentation, multiprocessing: contexts and start methods.
+    <https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods>
