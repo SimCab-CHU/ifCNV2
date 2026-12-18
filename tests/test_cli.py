@@ -12,6 +12,7 @@ from bamfactory import write_fasta
 from ifcnv import __version__
 from ifcnv.cli import main
 from ifcnv.counts import RunCounts, write_counts
+from ifcnv.segment import SEGMENT_COLUMNS
 from ifcnv.targets import read_bed
 
 
@@ -114,3 +115,16 @@ def test_call_command(tmp_path, toy_bed):
     z = pd.read_csv(output / "z_score.tsv", sep="\t")
     assert z.columns.tolist() == depth.columns.tolist()
     assert np.isfinite(z[["S0", "S1", "S2", "S3", "S4"]].to_numpy()).all()
+    segments = pd.read_csv(output / "segments.tsv", sep="\t")
+    assert segments.columns.tolist() == list(SEGMENT_COLUMNS)
+    assert segments.groupby("sample")["targets"].sum().to_dict() == dict.fromkeys(pon.index, 5)
+    assert set(segments["chrom"]) == {"chr1", "chr2"}
+    pairs = pd.read_csv(output / "correlation.tsv", sep="\t")
+    assert pairs["first"].tolist() == ["GENE1_T1", "GENE2_T2", "GENE2_T3"]
+    assert pairs["rho"].between(0, 1).all()
+    assert pon["breakpoints"].ge(0).all()
+    assert "residual_autocorrelation" in pon.columns
+    assert record["parameters"]["segment"]["alpha"] == 0.05
+    assert record["results"]["breakpoint_penalty"] >= 0
+    assert record["results"]["neighbour_correlation"][0]["distance"] == "all"
+    assert 0 <= record["results"]["pon_members_with_breakpoints"] <= pon["in_pon"].sum()

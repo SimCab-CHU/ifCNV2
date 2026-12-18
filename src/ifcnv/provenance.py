@@ -49,7 +49,11 @@ def _package_version(package: str) -> str | None:
 
 def _as_json_value(value: Any) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return dataclasses.asdict(value)
+        return _as_json_value(dataclasses.asdict(value))
+    if isinstance(value, Mapping):
+        return {key: _as_json_value(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_as_json_value(val) for val in value]
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)  # JSON has no infinity or NaN
     return value

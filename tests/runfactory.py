@@ -41,6 +41,7 @@ def simulate_depth(
     noise: float = 0.15,
     noise_by_sample: Mapping[int, float] | None = None,
     target_scale: Sequence[float] | np.ndarray | None = None,
+    correlation: float = 0.0,
     cnvs: Sequence[Cnv] = (),
     x_copies: Sequence[int] | None = None,
     seed: int = 0,
@@ -53,6 +54,8 @@ def simulate_depth(
         noise: Standard deviation of the noise.
         noise_by_sample: Other standard deviations, by sample index.
         target_scale: Factor of the noise of each target (1 by default).
+        correlation: Correlation between the noise of consecutive targets of a
+            chromosome (a Gauss-Markov chain; 0 by default).
         cnvs: Changes added to some samples.
         x_copies: Number of X copies of each sample (2 by default).
         seed: Seed of the random generator.
@@ -63,9 +66,13 @@ def simulate_depth(
         sigma[sample] = value
     scale = np.ones(len(targets)) if target_scale is None else np.asarray(target_scale, float)
     effect = rng.normal(8, 1, len(targets))
-    noise_values = rng.normal(0, 1, (len(targets), n_samples)) * sigma * scale[:, np.newaxis]
-    depth = effect[:, np.newaxis] + noise_values
+    unit = rng.normal(0, 1, (len(targets), n_samples))
     chrom = targets["chrom"].to_numpy()
+    if correlation:
+        for t in np.flatnonzero(chrom[1:] == chrom[:-1]) + 1:
+            unit[t] = correlation * unit[t - 1] + np.sqrt(1 - correlation**2) * unit[t]
+    noise_values = unit * sigma * scale[:, np.newaxis]
+    depth = effect[:, np.newaxis] + noise_values
     for cnv in cnvs:
         rows = np.flatnonzero(chrom == cnv.chrom)[cnv.first : cnv.first + cnv.n_targets]
         depth[rows, cnv.sample] += cnv.log2

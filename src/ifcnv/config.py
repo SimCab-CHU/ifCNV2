@@ -8,6 +8,7 @@ be traced back to the parameters that produced it. Defaults are justified in
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -135,7 +136,7 @@ class PonConfig:
     """How the intra-run panel of normals (PoN) is chosen.
 
     Attributes:
-        seed: Seed of the Isolation Forest, the only random step of the run.
+        seed: Seed of the Isolation Forest.
         threshold: Samples whose anomaly score is above this value are left out
             of the PoN. 0.5 is the boundary that Liu et al. (2008) give between
             normal instances and possible anomalies.
@@ -208,3 +209,67 @@ class NoiseConfig:
             raise InputError(f"trend_min_window must be >= 3, got {self.trend_min_window}")
         if self.iterations < 1:
             raise InputError(f"iterations must be >= 1, got {self.iterations}")
+
+
+@dataclass(frozen=True)
+class SegmentConfig:
+    """How the profile of each sample is cut into segments.
+
+    Attributes:
+        alpha: Probability that a sample without CNV, whose noise follows the
+            model, gets at least one breakpoint. It sets the penalty of a
+            breakpoint, and so the smallest change that can be detected.
+        simulations: Profiles without CNV simulated to calibrate the penalty.
+            The cost grows with the square of the number of targets per
+            chromosome.
+        seed: Seed of the simulations.
+        correlation_gaps: Gaps between neighbouring targets, in bases, that cut
+            their pairs into distance classes for the correlation; a gap below
+            the first value means that the targets overlap.
+        min_class_pairs: Fewest autosomal pairs in a distance class; a smaller
+            class is merged with the next one.
+        min_pair_members: Fewest PoN members with which the correlation of a
+            pair is estimated on its own (shrunk towards its class); with
+            fewer, every pair gets its class value.
+        clip: z-scores are clipped at +-clip when correlations are estimated.
+        max_rho: Largest correlation between neighbouring targets.
+        block_gap: Targets at least this many bases apart belong to different
+            blocks (roughly, genes), whose offsets are independent.
+        min_block_targets: Fewest targets of a block for it to enter the
+            estimate of the offset variance.
+    """
+
+    alpha: float = 0.05
+    simulations: int = 1000
+    seed: int = 0
+    correlation_gaps: tuple[int, ...] = (0, 200, 1000, 10_000, 100_000)
+    min_class_pairs: int = 20
+    min_pair_members: int = 5
+    clip: float = 4.0
+    max_rho: float = 0.98
+    block_gap: int = 100_000
+    min_block_targets: int = 5
+
+    def __post_init__(self) -> None:
+        if not 0 < self.alpha < 1:
+            raise InputError(f"alpha must be in (0, 1), got {self.alpha}")
+        if self.simulations * self.alpha < 5:
+            raise InputError(
+                f"{self.simulations} simulations are too few for alpha = {self.alpha}: "
+                f"use at least {math.ceil(5 / self.alpha)}"
+            )
+        gaps = self.correlation_gaps
+        if not gaps or any(b <= a for a, b in zip(gaps[:-1], gaps[1:], strict=True)):
+            raise InputError(f"correlation_gaps must increase strictly, got {gaps}")
+        if self.min_class_pairs < 1:
+            raise InputError(f"min_class_pairs must be >= 1, got {self.min_class_pairs}")
+        if self.min_pair_members < 4:
+            raise InputError(f"min_pair_members must be >= 4, got {self.min_pair_members}")
+        if self.clip <= 0:
+            raise InputError(f"clip must be > 0, got {self.clip}")
+        if not 0 <= self.max_rho < 1:
+            raise InputError(f"max_rho must be in [0, 1), got {self.max_rho}")
+        if self.block_gap <= 0:
+            raise InputError(f"block_gap must be > 0, got {self.block_gap}")
+        if self.min_block_targets < 2:
+            raise InputError(f"min_block_targets must be >= 2, got {self.min_block_targets}")

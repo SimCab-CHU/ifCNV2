@@ -42,7 +42,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | 1. Quality control and normalisation | `qc`, `normalize` | done (section 6) |
 | 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | done (section 7) |
 | 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | done (section 8) |
-| 4. Segmentation of consecutive targets (CBS family [5, 6]), empirical null | `segment` | planned |
+| 4. Segmentation of consecutive targets: optimal partitioning [26] under a Gauss-Markov model of the noise, penalty calibrated by simulation | `segment` | done (section 9) |
 | 5. Calls and annotation; germline and somatic profiles | `call` | planned |
 | 6. Self-contained HTML report | `report` | planned |
 
@@ -407,7 +407,7 @@ segmentation must allow for this correlation (sections 8 and 9).
 
 ## 8. Noise model (stage 3)
 
-`ifcnv call` now continues with the noise model and stops after it. It adds
+`ifcnv call` continues with the noise model. It adds
 `noise_targets.tsv` (the noise of each target), `z_score.tsv` (every log2 ratio
 divided by its standard deviation) and a `noise_factor` column to `pon.tsv`;
 `provenance_call.json` records the prior degrees of freedom and the
@@ -544,6 +544,303 @@ the normal samples), with a contamination parameter (`-ct`, default 0.05),
 flags targets, and a localisation score (`-sT`) summarises them per region.
 Version 2 replaces both with z-scores and the segmentation of the next stage.
 
+## 9. Segmentation (stage 4)
+
+`ifcnv call` continues with the segmentation and stops after it. It adds
+`segments.tsv` (the segments of every sample), `correlation.tsv` (the
+correlation between the noise of each pair of neighbouring targets) and two
+columns to `pon.tsv`: `breakpoints` and `residual_autocorrelation`. Under
+`results`, `provenance_call.json` records the correlation of each distance
+class, the standard deviation of the gene offsets, the penalty of a breakpoint
+and the number of PoN members with a breakpoint.
+
+### Why the correlation between neighbouring targets matters
+
+CBS judges a candidate segment against a null distribution obtained by
+permuting the values [5, 6]: the targets are taken as exchangeable. Coverage
+noise is not. Microarray data already showed waves of correlated noise along
+the genome [30, 31]. In the example run, the z-scores of neighbouring targets
+of the PoN members correlate at 0.83 within an exon (250 pairs of amplicons)
+and at 0.29 between neighbouring exons (133 pairs).
+
+The variance of the standardised mean of L consecutive targets, over all
+windows within a gene and the 13 PoN members, is 1 when the model of the noise
+is right:
+
+| L | Windows | Independent targets | Markov chain, one ρ per distance class | Markov chain, ρ per pair |
+|---|---|---|---|---|
+| 2 | 4966 | 1.60 | 0.98 | 0.95 |
+| 4 | 4836 | 2.40 | 0.98 | 0.91 |
+| 8 | 4576 | 3.39 | 1.10 | 0.99 |
+| 12 | 4316 | 4.31 | 1.26 | 1.13 |
+| 20 | 3796 | 5.88 | 1.51 | 1.36 |
+
+Under independence, a run of 20 targets of a PoN member carries a standardised
+mean whose standard deviation is √5.88 = 2.4 instead of 1: counting targets
+overstates the evidence of a change. A Gauss-Markov chain (each target
+correlates with the next at ρ, and with targets further away at the product of
+the ρ between them) removes most of the excess. Most, not all: what remains at
+12 to 20 targets comes from gene offsets (below).
+
+### Model
+
+- Along a chromosome, the noise of the log2 ratios of a sample is a
+  Gauss-Markov chain with standard deviations σ_t (the noise model, section 8)
+  and correlations ρ_t between target t and target t + 1. Its precision
+  matrix is tridiagonal. With u_t = x_t / σ_t, the whitened values
+  w_t = (u_t − ρ u_{t−1}) / √(1 − ρ²) and the whitened design
+  c_t = (1/σ_t − ρ/σ_{t−1}) / √(1 − ρ²) give the generalised least squares
+  (GLS) level of a segment, Σcw / Σcc, and its residual sum of squares,
+  Σw² − (Σcw)² / Σcc. The first target of a segment uses u and 1/σ. All
+  sums come from cumulative sums, so the statistics of any segment cost O(1).
+- Segments are independent given the breakpoints: the chain is cut at each
+  breakpoint, which raises the log-determinant of the covariance by
+  −log(1 − ρ²). The cost of a partition is the sum, over its segments, of
+  their residual sums of squares, plus that term and a penalty β per
+  breakpoint.
+- The partition of least cost is found exactly by optimal partitioning [26],
+  in O(n²) per chromosome of n targets, vectorised over the samples. PELT's
+  pruning [27] needs a constant K such that cutting a segment never raises its
+  cost by more than K. Here, cutting the chain replaces the conditional
+  likelihood of the target after the cut by its marginal one, which can raise
+  the cost by any amount.
+- Chakar *et al.* segment a series whose noise is an AR(1) process by
+  decorrelating it with a robust estimate of the autocorrelation, then
+  running dynamic programming [28]. The model here is the same idea with one
+  ρ per pair of neighbours, since the distance between targets varies along a
+  panel.
+
+### Correlation of each pair of neighbours
+
+- Pairs of neighbours are grouped by the gap between the targets: overlap
+  (negative gap), 0-200, 200-1000, 1000-10000, 10000-100000 and 100000 bases
+  or more. Going from the shortest gaps up, a class with fewer than 20
+  autosomal pairs is merged with the next.
+- The correlation of a class is the Pearson correlation of the members'
+  z-scores, clipped at ±4, pooled over its autosomal pairs. Each pair also
+  gets its own correlation r over the m members. On Fisher's scale, atanh r
+  has a sampling variance of 1/(m − 3) [32]; the spread of the true values
+  between the pairs of a class is what the observed variance exceeds it by.
+  Each pair's value is shrunk towards its class by the usual normal-normal
+  empirical Bayes weight [33], spread² / (spread² + 1/(m − 3)). With fewer
+  than 5 members, every pair gets its class value. ρ is kept in [0, 0.98],
+  and is 0 between chromosomes.
+- One ρ per class is not enough. In the example run, 6 of the 13 PoN members
+  had breakpoints with class values, always at the same pairs, where the
+  members' correlation was far below the class: BRCA2 exon 11
+  STA100562-STA100563 (r = −0.02) and NF1 exon 21 STA101815-STA100846
+  (r = −0.40), both within an exon. With values per pair (shrinkage weights
+  0.92 within exons, 0.74 for the other pairs), 2 members have breakpoints.
+- A robust estimate of the correlation [29] was tried first. On these data it
+  follows the majority of the pairs rather than their mean (0.836 against
+  0.638 for Pearson, all pairs pooled; 0.943 against 0.833 within exons) and
+  over-corrected: all 13 members had breakpoints.
+- `correlation.tsv` lists every pair: the gap, the distance class, the
+  members' correlation and the ρ used.
+
+### Penalty
+
+- β is calibrated by simulation, so that a sample without CNV whose noise
+  follows the model gets at least one breakpoint with probability α (option
+  `--segment-alpha`, 0.05 by default). Profiles without CNV are drawn from
+  the chain, with the standard deviations of a typical sample (the median
+  over the members of σ_t / k_j: β does not depend on a sample's factor,
+  which scales its whole profile) and the ρ of the run. For each profile, the
+  critical penalty is the largest gain per breakpoint of a partition with one
+  or two breakpoints over the whole chromosome, maximised over the
+  chromosomes. β is the 1 − α quantile of the critical penalties of 1000
+  profiles (`--simulations`).
+- A null profile whose best partition has three breakpoints or more, while no
+  partition with one or two beats the whole chain, is missed. On profiles
+  drawn from the model fitted to simulated runs, the fraction that gets a
+  breakpoint is 0.048 to 0.058 for α = 0.05, and 0.009 to 0.010 for
+  α = 0.01 (4000 profiles; benchmark below, part 1).
+- Cost grows with the square of the number of targets per chromosome. With
+  1000 profiles, the calibration takes 1.3 s for 1000 targets on 5
+  chromosomes and 6.3 s for 4992 targets on 24 (208 per chromosome), where
+  segmenting 96 samples takes 0.3 s. With 833 targets per chromosome (19992
+  in all), 200 profiles take 20 s and the 96 samples 6 s.
+- In the example run, β = 13.2 for α = 0.05 (16.1 for α = 0.01). A segment of
+  one target inside a chromosome needs two breakpoints, so roughly
+  |T| > √(2β) = 5.1, where T is the deviation of that target in units of its
+  standard deviation given its neighbours, which is smaller than its own
+  standard deviation when they are correlated (√β = 3.6 at the end of a
+  chromosome). A heterozygous deletion of one amplicon whose noise is 0.24
+  (log2), between uncorrelated neighbours, is a deviation of 4.2: it will
+  usually be missed. Such events are left to the calling stage, which can
+  test single targets.
+
+### Gene offsets
+
+- Beyond a few targets, the levels of the PoN members vary more than the
+  Markov chain predicts (table above, L = 12 and 20). The variance is in the
+  level of whole genes: the difference between the two halves of a gene, or
+  between neighbouring quarters, varies less than the chain predicts (the
+  median of d²/v is 0.49 and 0.51 times that of χ² with one degree of
+  freedom; see the limitation below). Each gene of each sample thus carries
+  an offset of variance τ².
+- Blocks are runs of targets less than 100 kb apart (roughly, genes). τ² is
+  the value at which the median, over the blocks of at least 5 targets and the
+  members, of m² / (v + τ²) equals the median of χ² with one degree of
+  freedom, where m is the GLS mean of the block and v its variance under the
+  chain. The median keeps a few blocks carrying a CNV from inflating τ.
+- A segment within a gene absorbs the gene's offset in its level. The
+  offsets enter the standard error of that level: se² = 1/Σcc + τ² Σ_b g_b²,
+  where g_b is the share of the segment's precision in block b (1 for a
+  segment within one gene). t = level / se.
+- The level of a segment is tested against 0, not against the rest of its gene:
+  a CNV elsewhere in the gene would bias the contrast.
+- In the example run, τ = 0.062. Gene by gene, with one ρ per distance class:
+  PDGFRA 0.113, KIT 0.061, PTEN 0.200, BRCA2 0.096 and NF1 0.074.
+
+### Outputs
+
+- `segments.tsv`: one row per segment: `sample`, `chrom`, `start` and `end`
+  (of its first and last targets), `first_target`, `last_target`, `targets`,
+  `n_eff` (the number of independent targets it is worth,
+  1 + Σ(1 − ρ)/(1 + ρ)), `log2_ratio` (GLS level), `se` and `t`.
+- `pon.tsv`: `breakpoints`, and `residual_autocorrelation`, the correlation
+  between the whitened residuals of neighbouring targets within segments
+  (near 0 when the correlation model fits the sample). It is only reported.
+
+### Simulations
+
+`benchmarks/segment_simulation.py` simulates amplicon panels of 599 targets
+on 10 chromosomes: 15 genes of 8 to 20 exons, 1 to 4 overlapping amplicons per
+exon. Counts are Poisson; the extra-Poisson noise follows a Gauss-Markov chain
+along each gene, with ρ = 0.85 between overlapping amplicons (but 0 for 10 % of
+those pairs), 0.3 between exons and 0 between genes, and each gene of each
+sample carries an offset of standard deviation τ. Half of the samples carry
+one CNV of 1, 2, 5 or 20 targets, a loss (log2 −1) or a gain (log2 0.58). Each
+run is segmented four ways: ρ = 0 everywhere (independent), one ρ per class
+(class), ρ per pair (pair, the default) at α = 0.05, and pair at α = 0.01.
+
+Fraction of the samples without CNV that get at least one breakpoint (10
+runs per row; samples without CNV per row: 60, 120 and 240 for n = 12, 24
+and 48):
+
+| n | τ | Independent | Class | Pair | Pair, α = 0.01 |
+|---|---|---|---|---|---|
+| 12 | 0 | 0.567 | 0.167 | 0.083 | 0.033 |
+| 12 | 0.07 | 0.833 | 0.317 | 0.250 | 0.167 |
+| 12 | 0.15 | 0.917 | 0.450 | 0.333 | 0.233 |
+| 24 | 0 | 0.750 | 0.133 | 0.033 | 0.008 |
+| 24 | 0.07 | 0.875 | 0.258 | 0.217 | 0.142 |
+| 24 | 0.15 | 0.950 | 0.467 | 0.342 | 0.208 |
+| 48 | 0 | 0.738 | 0.108 | 0.058 | 0.017 |
+| 48 | 0.07 | 0.900 | 0.287 | 0.221 | 0.121 |
+| 48 | 0.15 | 0.942 | 0.558 | 0.396 | 0.283 |
+
+Without gene offsets (τ = 0): with independent targets, 57 to 75 % of the
+samples without CNV get a breakpoint. One ρ per class still gives 11 to 17 %:
+the pairs whose correlation is 0 look like breakpoints. With ρ per pair, 3.3
+to 8.3 % for α = 0.05 (5.5 % over the 420 samples) and 0.8 to 3.3 % for
+α = 0.01 (1.7 %). Gene offsets raise all these rates (see the limitation
+below).
+
+Standard deviation of t over the segments that span a whole one-gene
+chromosome in samples without CNV (1 when t is calibrated); `pair, no offset`
+leaves τ out of the standard error:
+
+| n | τ | Independent | Class | Pair | Pair, no offset |
+|---|---|---|---|---|---|
+| 12 | 0 | 1.00 | 0.94 | 0.90 | 0.90 |
+| 12 | 0.07 | 1.07 | 1.14 | 1.17 | 1.57 |
+| 12 | 0.15 | 1.12 | 1.22 | 1.25 | 2.08 |
+| 24 | 0 | 1.01 | 0.94 | 0.93 | 0.94 |
+| 24 | 0.07 | 1.04 | 1.03 | 1.04 | 1.66 |
+| 24 | 0.15 | 1.07 | 1.10 | 1.14 | 2.18 |
+| 48 | 0 | 1.01 | 0.99 | 0.97 | 0.98 |
+| 48 | 0.07 | 1.01 | 1.03 | 1.03 | 1.79 |
+| 48 | 0.15 | 1.04 | 1.04 | 1.04 | 2.09 |
+
+Without τ in the standard error, t is too large by 57 to 118 % as soon as
+genes carry offsets. With it, its standard deviation is 0.90 to 1.25; the
+values furthest from 1 are for n = 12, where τ is estimated from the fewest
+members.
+
+CNVs found (a segment with a reciprocal overlap of at least 50 % and the same
+sign), in runs without gene offsets:
+
+| Targets | Change | Independent | Class | Pair | Pair, α = 0.01 | Pair, exact bounds | Pair, median \|t\| |
+|---|---|---|---|---|---|---|---|
+| 1 | gain | 0.12 | 0.24 | 0.20 | 0.16 | 0.20 | 5.7 |
+| 1 | loss | 0.60 | 0.73 | 0.72 | 0.67 | 0.70 | 7.0 |
+| 2 | gain | 0.20 | 0.26 | 0.28 | 0.18 | 0.28 | 5.6 |
+| 2 | loss | 1.00 | 1.00 | 1.00 | 0.97 | 0.98 | 8.3 |
+| 5 | gain | 0.93 | 0.80 | 0.75 | 0.62 | 0.65 | 6.7 |
+| 5 | loss | 1.00 | 1.00 | 1.00 | 1.00 | 0.98 | 10.7 |
+| 20 | gain | 1.00 | 1.00 | 1.00 | 1.00 | 0.85 | 12.5 |
+| 20 | loss | 0.98 | 1.00 | 1.00 | 1.00 | 0.92 | 21.8 |
+
+40 to 60 CNVs per row (gains of 5 and 20 targets only occur with n = 24 and 48).
+
+With ρ per pair at α = 0.05, losses (log2 −1) are found 72 % of the time when
+they cover one target, always from two targets on; gains (log2 0.58) 20 % of
+the time for one target, 28 % for two, 75 % for five and always for 20. The
+bounds are exact for most CNVs found. Modelling the correlation helps short
+events among correlated neighbours: a deviation that the neighbours do not
+share is unlikely under the chain, so one-target losses are found 72 % of the
+time against 60 % with independent targets. Independent targets find more
+gains of five targets (93 % against 75 %), but at the price of a breakpoint in
+57 to 75 % of the samples without CNV.
+
+### Limitation: gene offsets also add breakpoints
+
+With τ = 0.07 (the example run has 0.062), 22 to 25 % of the samples without
+CNV get a breakpoint at α = 0.05; with τ = 0.15, 33 to 40 %. Over the 420
+samples without CNV of each τ (benchmark, part 2c), breakpoints fell at the
+boundary between the two genes of a chromosome 0, 41 and 141 times for
+τ = 0, 0.07 and 0.15, and inside genes 27, 69 and 56 times. Two mechanisms:
+
+- The chain has no gene offsets: the step between the offsets of two genes of
+  a chromosome is a change of level.
+- ρ is estimated from the members' z-scores, which include the offsets. The
+  offsets add correlation between all the targets of a gene, so ρ is
+  overestimated for the noise left once a segment has absorbed its gene's
+  offset; the whitened residuals are then overdispersed. The offsets also
+  enter the standard deviations σ_t, which pulls the other way: inside genes,
+  the effect is not monotone in τ. In the example run, the halves of genes
+  differ less than the chain predicts (above), as this mechanism implies.
+
+t stays calibrated (table above), so the extra breakpoints split segments
+without making them significant. A model with the offsets inside the
+segmentation would remove both mechanisms: blocks as independent chains, ρ
+and σ estimated net of the offsets, and, for a segment that spans several
+genes, a cost in which the gene means may differ by their offsets. It is not
+implemented in this version.
+
+### Example run of ifCNV 0.2
+
+The run has no BED file: the coordinates were rebuilt from the target names
+(overlapping amplicons 100 bp apart, exons 3 kb apart, genes 1 Mb apart), so
+the distance classes are approximate.
+
+- Correlation: 0.83 for the class `overlap` (the amplicons of an exon; 250
+  pairs, spread 1.09 on Fisher's scale, weight 0.92), 0.29 for the other pairs
+  (133 pairs, weight 0.74). τ = 0.062, β = 13.2.
+- PoN members with a breakpoint: 2 of 13. X22D01254 has a loss of BRCA2 exons
+  2-3 (3 targets, log2 −0.95, t = −8.4) and D22D01259T a loss of NF1 exon 15
+  (2 targets, −0.82, t = −5.0). Both may be real.
+- Other segments with |t| ≥ 4: chr4 (PDGFRA to KIT, 61 targets) gained in
+  N22D01242 (log2 1.90, t = 27.9), P22D01262 (1.39, t = 21.4) and N22D01235
+  (1.29, t = 17.9); PTEN lost in N22D01242 (−2.57, t = −18.8) and N22D01235
+  (−0.61, t = −4.1); BRCA2 lost in N22D01235 (−0.66, t = −9.0) and gained in
+  D22D01243T (0.75, t = 10.0); BRCA2 exon 2 lost in D22D01255T (one target,
+  −4.97, t = −7.2); NF1 lost in D22D01243T (−0.33, t = −4.6); and BRCA2 as a
+  whole at +0.32 (t = 4.4) in D22D01253T, a PoN member without breakpoint.
+- X22D00867, whose noise factor is 6.6, has 9 breakpoints and segments with
+  |t| up to 5.7: the calling stage will need a rule for such samples.
+- Residual autocorrelation: −0.12 to 0.13.
+
+### ifCNV 0.2 options for this stage
+
+ifCNV 0.2 has no segmentation: within an aberrant sample, a one-dimensional
+Isolation Forest flags targets, and a localisation score (`-sT`) summarises
+them per region. Version 2 replaces both with this stage. Its options:
+`--segment-alpha` (α), `--simulations` (number of simulated profiles) and
+`--seed` (shared with the Isolation Forest).
+
 ## References
 
 1. Cabello-Aguilar S *et al.* ifCNV: A novel isolation-forest-based package to
@@ -604,3 +901,28 @@ Version 2 replaces both with z-scores and the segmentation of the next stage.
 25. Benjamini Y, Hochberg Y. Controlling the false discovery rate: a practical and
     powerful approach to multiple testing. *J R Stat Soc B* 1995;57:289-300.
     [doi:10.1111/j.2517-6161.1995.tb02031.x](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x)
+26. Jackson B, Scargle JD, Barnes D *et al.* An algorithm for optimal partitioning
+    of data on an interval. *IEEE Signal Process Lett* 2005;12:105-108.
+    [doi:10.1109/LSP.2001.838216](https://doi.org/10.1109/LSP.2001.838216)
+27. Killick R, Fearnhead P, Eckley IA. Optimal detection of changepoints with a
+    linear computational cost. *J Am Stat Assoc* 2012;107:1590-1598.
+    [doi:10.1080/01621459.2012.737745](https://doi.org/10.1080/01621459.2012.737745)
+28. Chakar S, Lebarbier E, Lévy-Leduc C, Robin S. A robust approach for
+    estimating change-points in the mean of an AR(1) process. *Bernoulli*
+    2017;23:1408-1447. [doi:10.3150/15-BEJ782](https://doi.org/10.3150/15-BEJ782)
+29. Gnanadesikan R, Kettenring JR. Robust estimates, residuals, and outlier
+    detection with multiresponse data. *Biometrics* 1972;28:81-124.
+    [doi:10.2307/2528963](https://doi.org/10.2307/2528963)
+30. Marioni JC, Thorne NP, Valsesia A *et al.* Breaking the waves: improved
+    detection of copy number variation from microarray-based comparative genomic
+    hybridization. *Genome Biol* 2007;8:R228.
+    [doi:10.1186/gb-2007-8-10-r228](https://doi.org/10.1186/gb-2007-8-10-r228)
+31. Diskin SJ, Li M, Hou C *et al.* Adjustment of genomic waves in signal
+    intensities from whole-genome SNP genotyping platforms. *Nucleic Acids Res*
+    2008;36:e126. [doi:10.1093/nar/gkn556](https://doi.org/10.1093/nar/gkn556)
+32. Fisher RA. On the "probable error" of a coefficient of correlation deduced
+    from a small sample. *Metron* 1921;1:3-32.
+    <https://digital.library.adelaide.edu.au/dspace/handle/2440/15169>
+33. Efron B, Morris C. Data analysis using Stein's estimator and its
+    generalizations. *J Am Stat Assoc* 1975;70:311-319.
+    [doi:10.1080/01621459.1975.10479864](https://doi.org/10.1080/01621459.1975.10479864)
