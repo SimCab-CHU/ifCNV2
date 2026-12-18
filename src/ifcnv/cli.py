@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ifcnv import __version__
-from ifcnv.config import CountConfig, NormalizeConfig, QCConfig, TargetConfig
+from ifcnv.config import CountConfig, NormalizeConfig, PonConfig, QCConfig, TargetConfig
 from ifcnv.errors import InputError
 from ifcnv.provenance import build_record, describe_file, write_record
 
@@ -190,11 +190,11 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
     qc_defaults = QCConfig()
     parser = commands.add_parser(
         "call",
-        help="analyse a count matrix (this version: quality control and normalisation)",
+        help="analyse a count matrix (this version: up to the panel of normals)",
         description=(
             "Analyse the count matrix of one run. This development version stops after "
-            "quality control and normalisation: it writes qc_targets.tsv, qc_samples.tsv, "
-            "log2_depth.tsv and provenance_call.json."
+            "the panel of normals: it writes qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, "
+            "pon.tsv, log2_ratio.tsv and provenance_call.json."
         ),
     )
     parser.add_argument(
@@ -268,14 +268,34 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         default=NormalizeConfig().gc_correction,
         help="remove the GC trend of each sample; needs --fasta (default: on)",
     )
+
+    pon_defaults = PonConfig()
+    pon = parser.add_argument_group("panel of normals")
+    pon.add_argument(
+        "--pon-threshold",
+        type=float,
+        default=pon_defaults.threshold,
+        metavar="SCORE",
+        help=(
+            "leave out of the panel of normals the samples whose Isolation Forest anomaly "
+            "score is higher (default: %(default)s)"
+        ),
+    )
+    pon.add_argument(
+        "--seed",
+        type=int,
+        default=pon_defaults.seed,
+        help="seed of the Isolation Forest (default: %(default)s)",
+    )
     add_logging_options(parser)
     parser.set_defaults(handler=run_call)
 
 
 def run_call(args: argparse.Namespace) -> int:
-    """``ifcnv call``: count matrix to quality control and normalised depths."""
+    """``ifcnv call``: count matrix to log2 ratios against the panel of normals."""
     from ifcnv.counts import read_counts, write_matrix
     from ifcnv.normalize import normalize
+    from ifcnv.pon import select_pon
     from ifcnv.qc import run_qc
     from ifcnv.targets import annotate_gc, read_bed
 
@@ -287,6 +307,7 @@ def run_call(args: argparse.Namespace) -> int:
         exclude_targets=args.exclude_targets,
     )
     normalize_config = NormalizeConfig(gc_correction=args.gc_correction)
+    pon_config = PonConfig(seed=args.seed, threshold=args.pon_threshold)
 
     bed = None if args.bed is None else read_bed(args.bed, target_config)
     run = read_counts(args.counts, targets=bed, config=target_config)
@@ -298,6 +319,7 @@ def run_call(args: argparse.Namespace) -> int:
     qc = run_qc(run, qc_config)
     kept = run.subset(qc.kept_targets, qc.kept_samples)
     normalized = normalize(kept, normalize_config)
+    pon = select_pon(normalized.log2_depth, kept.targets, pon_config)
 
     output = _output_directory(args.output)
     qc_targets = qc.targets
@@ -310,18 +332,25 @@ def run_call(args: argparse.Namespace) -> int:
     write_matrix(
         kept.targets, normalized.log2_depth, output / "log2_depth.tsv", float_format="%.4f"
     )
+    pon.samples.to_csv(output / "pon.tsv", sep="\t", float_format="%.4f")
+    write_matrix(kept.targets, pon.log2_ratio, output / "log2_ratio.tsv", float_format="%.4f")
 
     inputs = {
         "counts": describe_file(args.counts, checksum=True),
         "bed": None if args.bed is None else describe_file(args.bed, checksum=True),
         "fasta": None if args.fasta is None else describe_file(args.fasta),
     }
-    parameters = {"targets": target_config, "qc": qc_config, "normalize": normalize_config}
+    parameters = {
+        "targets": target_config,
+        "qc": qc_config,
+        "normalize": normalize_config,
+        "pon": pon_config,
+    }
     record = build_record("call", args.argv, parameters=parameters, inputs=inputs)
     write_record(record, output / "provenance_call.json")
     log.warning(
-        "ifcnv %s stops after normalisation: the panel of normals, segmentation and calls "
-        "are not implemented yet",
+        "ifcnv %s stops after the panel of normals: the noise model, segmentation and "
+        "calls are not implemented yet",
         __version__,
     )
     return 0

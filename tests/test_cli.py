@@ -85,5 +85,21 @@ def test_call_command(tmp_path, toy_bed):
     assert qc_targets["gc"].between(0, 1).all()
     depth = pd.read_csv(output / "log2_depth.tsv", sep="\t")
     assert depth.columns.tolist() == ["chrom", "start", "end", "name", "S0", "S1", "S2", "S3", "S4"]
+    pon = pd.read_csv(output / "pon.tsv", sep="\t", index_col="sample")
+    assert pon.index.tolist() == ["S0", "S1", "S2", "S3", "S4"]
+    assert pon["in_pon"].sum() >= 3
+    assert pon["anomaly_score"].between(0, 1).all()
+    ratio = pd.read_csv(output / "log2_ratio.tsv", sep="\t")
+    assert ratio.columns.tolist() == depth.columns.tolist()
+    assert ratio[["S0", "S1", "S2", "S3", "S4"]].notna().all().all()
     record = json.loads((output / "provenance_call.json").read_text())
     assert record["parameters"]["qc"]["exclude_samples"] == "^NTC"
+    assert record["parameters"]["pon"] == {
+        "seed": 0,
+        "threshold": 0.5,
+        "n_trees": 500,
+        "clip_quantile": 0.75,
+        "max_iterations": 3,
+        "max_segment_length": 50,
+    }
+    assert "scikit-learn" in record["dependencies"]

@@ -12,6 +12,7 @@ from ifcnv.targets import (
     chrom_sort_key,
     is_mitochondrial,
     is_sex_chromosome,
+    is_x_chromosome,
     make_targets,
     read_bed,
     region_of,
@@ -37,6 +38,10 @@ def test_chromosome_kinds():
     assert is_sex_chromosome("chrX")
     assert is_sex_chromosome("Y")
     assert not is_sex_chromosome("chr1")
+    assert is_x_chromosome("chrX")
+    assert is_x_chromosome("x")
+    assert not is_x_chromosome("chrY")
+    assert not is_x_chromosome("chrX_random")
     assert is_mitochondrial("chrM")
     assert is_mitochondrial("MT")
     assert not is_mitochondrial("chr1")

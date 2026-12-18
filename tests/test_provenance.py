@@ -32,7 +32,7 @@ def test_record_round_trip(tmp_path):
     assert loaded["parameters"]["params"] == {"threshold": 0.5, "name": "x"}
     assert loaded["inputs"]["bed"]["size"] == bed.stat().st_size
     assert loaded["inputs"]["bed"]["sha256"] == hashlib.sha256(bed.read_bytes()).hexdigest()
-    assert set(loaded["dependencies"]) == {"numpy", "pandas", "pysam"}
+    assert set(loaded["dependencies"]) == {"numpy", "pandas", "pysam", "scikit-learn"}
 
 
 def test_describe_file_without_checksum(tmp_path):

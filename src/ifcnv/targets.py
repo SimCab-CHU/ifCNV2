@@ -53,6 +53,11 @@ def is_sex_chromosome(chrom: str) -> bool:
     return _strip_chr(chrom).upper() in _SEX_CHROMOSOMES
 
 
+def is_x_chromosome(chrom: str) -> bool:
+    """True for X, with or without the ``chr`` prefix."""
+    return _strip_chr(chrom).upper() == "X"
+
+
 def is_mitochondrial(chrom: str) -> bool:
     """True for M and MT, with or without the ``chr`` prefix."""
     return _strip_chr(chrom).upper() in _MITOCHONDRIAL

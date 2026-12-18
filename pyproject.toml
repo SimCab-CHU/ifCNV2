@@ -30,6 +30,7 @@ dependencies = [
     "numpy>=1.26",
     "pandas>=2.2.1",
     "pysam>=0.22",
+    "scikit-learn>=1.4",
 ]
 
 [project.optional-dependencies]
@@ -50,7 +51,7 @@ path = "src/ifcnv/__init__.py"
 packages = ["src/ifcnv"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "README.md", "LICENSE"]
+include = ["src", "tests", "docs", "benchmarks", "README.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 100

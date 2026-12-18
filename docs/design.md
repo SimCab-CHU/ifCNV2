@@ -16,7 +16,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | ifCNV 0.2.2 | Observed in the audit | ifCNV 2 |
 |---|---|---|
 | Each sample is scaled by its total count | A large amplification pulls the rest of the sample down: median log2 ratio outside the amplified region, -0.38 for sample N22D01242 | Median-of-ratios size factors [3] on autosomal targets |
-| Isolation Forests without a fixed seed | Six identical runs (`-ct 0.2 -sT 50`) called N22D01242 at 4q12 three times | One seed for the run; consensus over several forests |
+| Isolation Forests without a fixed seed | Six identical runs (`-ct 0.2 -sT 50`) called N22D01242 at 4q12 three times | One seed for the run (`--seed`); 500 trees per forest; scores stable across seeds (section 7) |
 | Target-level Isolation Forest with a fixed contamination *c* | 4, 20 and 78 of the 388 targets flagged in the same samples for *c* = 0.01, 0.05 and 0.2 | Robust per-target z-scores with a noise model |
 | Regions matched by name prefix (`startswith`, unescaped regular expressions) | Region `13q13-BRCA2-E2` took 29 targets instead of 1 | Exact region keys; adjacency from genomic coordinates |
 | Localisation score computed per region name | Order of targets ignored; no control of false positives | Scan for segments of consecutive targets, with an empirical null |
@@ -40,7 +40,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 |---|---|---|
 | 0. Targets and counts | `targets`, `counts`, `bamcount` | done (section 5) |
 | 1. Quality control and normalisation | `qc`, `normalize` | done (section 6) |
-| 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | planned |
+| 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | done (section 7) |
 | 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | planned |
 | 4. Segmentation of consecutive targets (CBS family [5, 6]), empirical null | `segment` | planned |
 | 5. Calls and annotation; germline and somatic profiles | `call` | planned |
@@ -141,9 +141,8 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 
 ## 6. Quality control and normalisation (stage 1)
 
-`ifcnv call` reads a count matrix and, in this development version, stops after
-this stage. It writes `qc_targets.tsv`, `qc_samples.tsv` (with size factors),
-`log2_depth.tsv` and `provenance_call.json`.
+`ifcnv call` reads a count matrix. This stage writes `qc_targets.tsv`,
+`qc_samples.tsv` (with size factors), `log2_depth.tsv` and `provenance_call.json`.
 
 ### Quality control
 
@@ -232,6 +231,180 @@ trend is removed (`--no-gc-correction` turns this off).
 | `-rT` (kept the matching targets) | `--exclude-targets` (removes them) |
 | fixed filters: targets `^MSI`, samples `^TN`, `^TP`, `^HD`, `^H2` | none: use the two patterns |
 
+## 7. Panel of normals (stage 2)
+
+`ifcnv call` now continues with the selection of the panel of normals (PoN) and
+stops after it. It adds `pon.tsv` (features, anomaly score, PoN membership and X
+dosage group of each sample) and `log2_ratio.tsv` (log2 depth minus the PoN
+reference, for every target and sample).
+
+### Why select a PoN when the reference is a median
+
+The reference of a target is the median of its log2 depth over the PoN. A
+median resists a minority of CNV carriers, but not entirely: with k carriers of
+a gain among m samples, it moves to the m / (2 (m - k)) quantile of the
+others, 0.2 standard deviations of the noise for k = 3 and m = 22. The shift is
+small at one target but the same over the whole region the carriers share, and
+a segment statistic adds it up: 0.2 √61 ≈ 1.6 standard deviations over the 61
+targets of 4q12 in the example run. Carriers and noisy samples would also
+inflate the per-target variance of the noise model (stage 3). Leaving them out
+removes both effects; ifCNV 0.2 made the same choice [1].
+
+### Features
+
+Each sample is compared with the leave-one-out median of the current PoN (at
+first, every sample): a member is compared with the other members only, so
+that its own CNVs do not pull its reference. Only autosomal targets are used.
+Three features of the resulting log2 ratios describe how far a sample is from a
+normal profile:
+
+- **Noise**: 1.4826 × median |difference between consecutive targets| / √2,
+  over pairs of targets on the same chromosome. For independent noise of
+  standard deviation σ, the difference has standard deviation σ√2, and
+  1.4826 × the median absolute value is a consistent estimate of the standard
+  deviation of normal data [21]. A CNV shifts both targets of a pair and leaves
+  their difference unchanged, except at its two ends, so the estimate ignores
+  CNVs.
+- **Segment score**: the largest |sum of z| / √L over runs of L ≤ 50
+  consecutive targets of a chromosome, where z is the ratio minus its median,
+  divided by the noise. It is the statistic of a mean shift over a run of known
+  variance, as in circular binary segmentation [5] when the run is short
+  relative to the chromosome. A single target scores |z|; a run of L targets
+  shifted by d noise units scores about d √L.
+- **Autocorrelation**: the lag-1 correlation of consecutive z-scores on a
+  chromosome. Large CNVs and wavy profiles raise it.
+
+A prototype with three more features (the 1st and 99th percentiles of z and the
+fraction of |z| > 3) missed noisy samples and single-target deletions in
+simulations: those features repeat what noise and segment score already
+measure, and an isolation tree picks the feature of each split at random [2],
+so that redundant features take splits away from the informative ones.
+
+### Transforms
+
+- Noise and segment score are log-transformed. Their values span orders of
+  magnitude (in the example run, segment scores from 11 to 172), and an
+  isolation tree draws each split point uniformly between the extremes of the
+  node [2]: on the raw scale, one extreme value would leave the other samples
+  unresolved.
+- Each feature is then raised to its 75th percentile over the run (clipped from
+  below). A sample can only look anomalous by being worse than most: without
+  this, a sample much cleaner than the others is isolated as fast as a noisy one
+  (`test_anomaly_scores_flag_worse_samples_only`).
+
+### Scores, threshold and passes
+
+- The anomaly score is that of Liu *et al.* [2], s = 2^(-E(h)/c(n)), between 0
+  and 1: scores close to 1 mark anomalies, scores much smaller than 0.5 normal
+  instances, and when every score is close to 0.5 the sample has no distinct
+  anomaly. scikit-learn returns the opposite of this score [22]. Samples
+  scoring above 0.5 (`--pon-threshold`) are left out of the PoN. This is the
+  boundary that scikit-learn's `contamination="auto"`, the default of ifCNV 0.2,
+  also uses [22].
+- The forest has 500 trees, and its seed (`--seed`) is the only random step of
+  the analysis. On the example run, across seeds 0 to 9, the standard deviation
+  of any sample's score is at most 0.010 and the PoN is the same. ifCNV 0.2 set
+  no seed (section 1).
+- After a pass, the ratios are recomputed against the new PoN and the samples
+  scored again, until the PoN no longer changes (at most 3 passes).
+- At least half of the samples, and at least 3, stay in the PoN: when fewer
+  score below the threshold, the samples with the lowest scores are kept. A
+  median over fewer samples than that would follow the carriers.
+
+### Simulations
+
+`benchmarks/pon_simulation.py` simulates runs of n samples (Poisson counts, 300
+targets on 10 chromosomes, sample depths from 0.5 to 2). In each abnormal run,
+eight samples differ from the others; each abnormal run has a null twin without
+them. Fraction of each kind of sample left out of the PoN, over 20 replicates:
+
+| | n = 12 | n = 24 | n = 48 |
+|---|---|---|---|
+| amplification x4, 20 targets | 1.00 | 1.00 | 1.00 |
+| deletion x0.5, 3 targets | 0.00 | 1.00 | 1.00 |
+| deletion x0.5, 1 target | 0.00 | 1.00 | 1.00 |
+| gain x1.5, 30 targets | 1.00 | 1.00 | 1.00 |
+| extra noise, sd 0.3 | 1.00 | 1.00 | 1.00 |
+| extra noise, sd 0.15 | 0.90 | 1.00 | 1.00 |
+| shallow, depth x0.03 | 0.85 | 1.00 | 1.00 |
+| homozygous deletion, 5 targets | 1.00 | 1.00 | 1.00 |
+| normal samples (abnormal run) | 0.00 | 0.02 | 0.02 |
+| normal samples (null run) | 0.39 | 0.29 | 0.25 |
+| PoN size (abnormal run) | 6.25 | 15.75 | 39.10 |
+| PoN size (null run) | 7.35 | 17.10 | 36.05 |
+
+- From 24 samples, every abnormal sample is left out. With 12 samples, 8 of
+  them abnormal, the minimum PoN size (6) keeps the two least abnormal: the
+  single-copy deletions of 1 and 3 targets.
+- The scores are relative to the run. When no sample is abnormal, those at the
+  edge of the spread score just above 0.5 and are left out: a quarter to a third
+  of a null run.
+- That costs little. The sample median of m values from a normal distribution
+  has variance π σ² / (2 m) asymptotically (1 / (4 m f²), with f = 1 / (σ √(2π))
+  the density at the median), so a ratio has standard deviation
+  σ √(1 + π / (2 m)) against a PoN of m other samples. With 24 samples, that
+  is 1.034 σ against the 23 others and 1.048 σ against 16 (a PoN of 17, as in
+  the null runs). `tests/test_pon.py` checks this factor on simulated ratios.
+- Time, with 3 passes: 0.75 s per simulated run of 300 targets, 1.9 s for 96
+  samples and 5,000 targets, 10.6 s for 384 samples and 20,000 targets. Each
+  leave-one-out median is read from a single sort of each row: leaving out the
+  value of rank r shifts the ranks above r by one. For 384 samples and 20,000
+  targets this takes 0.96 s, against about 67 s for one median per sample.
+
+### X and Y
+
+- Samples are grouped by X dosage: the median, over X targets, of their log2
+  depth minus the run median. When the largest gap between sorted values
+  reaches 0.5 (half the log2 ratio between one and two copies), the samples
+  above it form the group `high` and those below it the group `low`. The groups
+  describe the observed dosage, not a declared sex.
+- X and Y targets are compared within the group: with its PoN members, or with
+  all its samples when it has fewer than two members. A sample alone in its
+  group gets no X or Y ratio, with a warning.
+- A change of a whole X in one sample moves that sample to the other group and
+  is not seen; changes of part of X are. Y targets in samples without a Y, and
+  Y calls in general, are left to the calling stage.
+
+### Example run of ifCNV 0.2
+
+Of the 22 samples that pass quality control, 13 form the PoN after 2 passes.
+The 9 left out are listed below, with the strongest run of consecutive targets
+behind their segment score (median log2 ratio over the run). The noise of the
+PoN members ranges from 0.063 to 0.140.
+
+| Sample | Score | Reason | ifCNV 0.2 outputs |
+|---|---|---|---|
+| N22D01242 | 0.67 | segment score 172: KIT and PDGFRA (4q12) +1.86, PTEN -2.68 | 4q12 and 10q23 |
+| D22D01243T | 0.64 | segment score 64: 50 targets of BRCA2 exon 11, +0.88 | none |
+| X22D00867 | 0.60 | noise 0.57 (median count 22) | none |
+| N22D01235 | 0.58 | segment score 117: KIT +1.25 and PDGFRA +1.48; PTEN -0.66, BRCA2 -0.64 | none |
+| P22D01262 | 0.58 | segment score 133: 4q12 +1.37 | 4q12 |
+| X22D00876 | 0.58 | noise 0.51 (median count 44) | none |
+| P22D01234 | 0.56 | noise 0.27 | none |
+| D22D01255T | 0.55 | segment score 57: one target, BRCA2 exon 2, -4.97 | none |
+| P22D01258 | 0.51 | segment score 30: 14 targets from PDGFRA exon 15 to KIT exon 4, -0.49 | none |
+
+The "ifCNV 0.2 outputs" column lists the reports in `examples/output_chromArm`
+of the ifCNV 0.2 repository. Whether N22D01235 and D22D01243T carry the changes
+seen here is not known; they are listed as signals for the calling stage, not
+as calls.
+
+The coordinates of this example are made up from the row order (the matrix has
+none), and there is no GC correction (no reference genome). In these real
+data, the PoN members have a median lag-1 autocorrelation of 0.57 and a median
+segment score of 18, against about 0 and 3 to 4.5 for independent noise in
+`tests/test_pon.py`: neighbouring targets are positively correlated. The PoN
+selection compares samples with each other and is not affected, but the noise
+model and the segmentation must allow for this correlation (stage 3).
+
+### ifCNV 0.2 options for this stage
+
+| ifCNV 0.2 | ifCNV 2 |
+|---|---|
+| two one-dimensional forests, on the 99th and 1st percentiles of each sample's counts divided by its mean count | one forest on three features of the log2 ratios to the PoN, repeated until the PoN is stable |
+| `-cs` (contamination, default `auto`, i.e. a score threshold of 0.5) | `--pon-threshold` (default 0.5) |
+| no seed | `--seed` (default 0) |
+
 ## References
 
 1. Cabello-Aguilar S *et al.* ifCNV: A novel isolation-forest-based package to
@@ -276,3 +449,9 @@ trend is removed (`--no-gc-correction` turns this off).
 20. Talevich E, Shain AH, Botton T, Bastian BC. CNVkit: genome-wide copy number
     detection and visualization from targeted DNA sequencing. *PLoS Comput Biol*
     2016;12:e1004873. [doi:10.1371/journal.pcbi.1004873](https://doi.org/10.1371/journal.pcbi.1004873)
+21. Rousseeuw PJ, Croux C. Alternatives to the median absolute deviation. *J Am
+    Stat Assoc* 1993;88:1273-1283.
+    [doi:10.1080/01621459.1993.10476408](https://doi.org/10.1080/01621459.1993.10476408)
+22. scikit-learn documentation, `sklearn.ensemble.IsolationForest`
+    (`score_samples`, `contamination`, `offset_`).
+    <https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.IsolationForest.html>

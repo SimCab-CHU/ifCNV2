@@ -14,7 +14,7 @@ from typing import Any
 
 from ifcnv import __version__
 
-DEPENDENCIES = ("numpy", "pandas", "pysam")
+DEPENDENCIES = ("numpy", "pandas", "pysam", "scikit-learn")
 
 
 def sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:

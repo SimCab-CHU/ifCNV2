@@ -128,3 +128,41 @@ class NormalizeConfig:
             raise InputError(f"gc_window must be in (0, 1], got {self.gc_window}")
         if self.gc_min_window < 3:
             raise InputError(f"gc_min_window must be >= 3, got {self.gc_min_window}")
+
+
+@dataclass(frozen=True)
+class PonConfig:
+    """How the intra-run panel of normals (PoN) is chosen.
+
+    Attributes:
+        seed: Seed of the Isolation Forest, the only random step of the run.
+        threshold: Samples whose anomaly score is above this value are left out
+            of the PoN. 0.5 is the boundary that Liu et al. (2008) give between
+            normal instances and possible anomalies.
+        n_trees: Number of trees of the forest.
+        clip_quantile: Each feature is raised to this quantile of the run, so
+            that a sample can only look anomalous by being worse than most.
+        max_iterations: The PoN is re-selected against its own reference until
+            it no longer changes, or this many times.
+        max_segment_length: Longest run of consecutive targets in the segment
+            score.
+    """
+
+    seed: int = 0
+    threshold: float = 0.5
+    n_trees: int = 500
+    clip_quantile: float = 0.75
+    max_iterations: int = 3
+    max_segment_length: int = 50
+
+    def __post_init__(self) -> None:
+        if not 0 < self.threshold < 1:
+            raise InputError(f"the PoN threshold must be in (0, 1), got {self.threshold}")
+        if self.n_trees < 1:
+            raise InputError(f"n_trees must be >= 1, got {self.n_trees}")
+        if not 0 <= self.clip_quantile < 1:
+            raise InputError(f"clip_quantile must be in [0, 1), got {self.clip_quantile}")
+        if self.max_iterations < 1:
+            raise InputError(f"max_iterations must be >= 1, got {self.max_iterations}")
+        if self.max_segment_length < 1:
+            raise InputError(f"max_segment_length must be >= 1, got {self.max_segment_length}")
