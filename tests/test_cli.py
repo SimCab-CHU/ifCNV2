@@ -4,11 +4,15 @@ import json
 import subprocess
 import sys
 
+import numpy as np
 import pandas as pd
 import pytest
+from bamfactory import write_fasta
 
 from ifcnv import __version__
 from ifcnv.cli import main
+from ifcnv.counts import RunCounts, write_counts
+from ifcnv.targets import read_bed
 
 
 def test_version(capsys):
@@ -57,3 +61,29 @@ def test_input_errors_are_reported_without_traceback(tmp_path, toy_bam, capsys):
     error = capsys.readouterr().err
     assert "cannot read" in error
     assert "Traceback" not in error
+
+
+def test_call_command(tmp_path, toy_bed):
+    rng = np.random.default_rng(0)
+    targets = read_bed(toy_bed)
+    counts = pd.DataFrame(
+        rng.poisson(200, (len(targets), 6)), columns=[f"S{i}" for i in range(5)] + ["NTC"]
+    )
+    matrix = tmp_path / "counts.tsv"
+    write_counts(RunCounts(targets, counts), matrix)
+    fasta = write_fasta(tmp_path / "ref.fa")
+    output = tmp_path / "out"
+    arguments = ["call", "-c", str(matrix), "-o", str(output), "--fasta", str(fasta), "-q"]
+    status = main([*arguments, "--exclude-samples", "^NTC"])
+    assert status == 0
+
+    samples = pd.read_csv(output / "qc_samples.tsv", sep="\t", index_col="sample")
+    assert samples.loc["NTC", "status"] == "excluded_by_name"
+    assert np.isnan(samples.loc["NTC", "size_factor"])
+    assert samples.loc["S0", "size_factor"] > 0
+    qc_targets = pd.read_csv(output / "qc_targets.tsv", sep="\t")
+    assert qc_targets["gc"].between(0, 1).all()
+    depth = pd.read_csv(output / "log2_depth.tsv", sep="\t")
+    assert depth.columns.tolist() == ["chrom", "start", "end", "name", "S0", "S1", "S2", "S3", "S4"]
+    record = json.loads((output / "provenance_call.json").read_text())
+    assert record["parameters"]["qc"]["exclude_samples"] == "^NTC"

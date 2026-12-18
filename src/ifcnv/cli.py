@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ifcnv import __version__
-from ifcnv.config import CountConfig
+from ifcnv.config import CountConfig, NormalizeConfig, QCConfig, TargetConfig
 from ifcnv.errors import InputError
 from ifcnv.provenance import build_record, describe_file, write_record
 
@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
         title="commands", dest="command", metavar="COMMAND", required=True
     )
     _add_count_command(commands)
+    _add_call_command(commands)
     return parser
 
 
@@ -178,6 +179,151 @@ def run_count(args: argparse.Namespace) -> int:
     record = build_record("count", args.argv, parameters={"count": config}, inputs=inputs)
     write_record(record, output / "provenance_count.json")
     log.info("Wrote %s", output / "counts.tsv")
+    return 0
+
+
+# --- ifcnv call ---------------------------------------------------------------
+
+
+def _add_call_command(commands: argparse._SubParsersAction) -> None:
+    target_defaults = TargetConfig()
+    qc_defaults = QCConfig()
+    parser = commands.add_parser(
+        "call",
+        help="analyse a count matrix (this version: quality control and normalisation)",
+        description=(
+            "Analyse the count matrix of one run. This development version stops after "
+            "quality control and normalisation: it writes qc_targets.tsv, qc_samples.tsv, "
+            "log2_depth.tsv and provenance_call.json."
+        ),
+    )
+    parser.add_argument(
+        "-c",
+        "--counts",
+        required=True,
+        type=Path,
+        metavar="TSV",
+        help="count matrix written by 'ifcnv count', or by ifCNV 0.2 (option -rm)",
+    )
+    parser.add_argument(
+        "-b",
+        "--bed",
+        type=Path,
+        help="targets (BED file); required for ifCNV 0.2 matrices, which have no coordinates",
+    )
+    parser.add_argument(
+        "-o", "--output", required=True, type=Path, metavar="DIR", help="output directory"
+    )
+    parser.add_argument(
+        "--fasta",
+        type=Path,
+        help="reference genome, to compute the GC content of targets (enables GC correction)",
+    )
+
+    regions = parser.add_argument_group("regions")
+    regions.add_argument(
+        "--region-sep",
+        default=target_defaults.region_sep,
+        metavar="TEXT",
+        help="separator of the fields of target names (default: %(default)r)",
+    )
+    regions.add_argument(
+        "--region-field",
+        type=int,
+        default=target_defaults.region_field,
+        metavar="N",
+        help="field of the target name that gives its region, from 0 (default: %(default)s)",
+    )
+
+    quality = parser.add_argument_group("quality control")
+    quality.add_argument(
+        "--min-target-median",
+        type=float,
+        default=qc_defaults.min_target_median,
+        metavar="N",
+        help="leave out targets with a lower median count (default: %(default)g)",
+    )
+    quality.add_argument(
+        "--min-sample-median",
+        type=float,
+        default=qc_defaults.min_sample_median,
+        metavar="N",
+        help="leave out samples with a lower median count (default: %(default)g)",
+    )
+    quality.add_argument(
+        "--exclude-samples",
+        metavar="REGEX",
+        help="leave out samples whose name contains a match (e.g. '^NTC|^H2O')",
+    )
+    quality.add_argument(
+        "--exclude-targets",
+        metavar="REGEX",
+        help="leave out targets whose name contains a match (e.g. '^MSI')",
+    )
+
+    normalisation = parser.add_argument_group("normalisation")
+    normalisation.add_argument(
+        "--gc-correction",
+        action=argparse.BooleanOptionalAction,
+        default=NormalizeConfig().gc_correction,
+        help="remove the GC trend of each sample; needs --fasta (default: on)",
+    )
+    add_logging_options(parser)
+    parser.set_defaults(handler=run_call)
+
+
+def run_call(args: argparse.Namespace) -> int:
+    """``ifcnv call``: count matrix to quality control and normalised depths."""
+    from ifcnv.counts import read_counts, write_matrix
+    from ifcnv.normalize import normalize
+    from ifcnv.qc import run_qc
+    from ifcnv.targets import annotate_gc, read_bed
+
+    target_config = TargetConfig(region_sep=args.region_sep, region_field=args.region_field)
+    qc_config = QCConfig(
+        min_target_median=args.min_target_median,
+        min_sample_median=args.min_sample_median,
+        exclude_samples=args.exclude_samples,
+        exclude_targets=args.exclude_targets,
+    )
+    normalize_config = NormalizeConfig(gc_correction=args.gc_correction)
+
+    bed = None if args.bed is None else read_bed(args.bed, target_config)
+    run = read_counts(args.counts, targets=bed, config=target_config)
+    log.info(
+        "Read %d targets and %d samples from %s", len(run.targets), len(run.samples), args.counts
+    )
+    if args.fasta is not None:
+        run = run.with_targets(annotate_gc(run.targets, args.fasta))
+    qc = run_qc(run, qc_config)
+    kept = run.subset(qc.kept_targets, qc.kept_samples)
+    normalized = normalize(kept, normalize_config)
+
+    output = _output_directory(args.output)
+    qc_targets = qc.targets
+    if "gc" in run.targets.columns:
+        qc_targets = qc_targets.join(run.targets[["gc"]])
+    qc_targets.to_csv(output / "qc_targets.tsv", sep="\t", index=False, float_format="%.4f")
+    qc.samples.join(normalized.size_factors).to_csv(
+        output / "qc_samples.tsv", sep="\t", float_format="%.4f"
+    )
+    write_matrix(
+        kept.targets, normalized.log2_depth, output / "log2_depth.tsv", float_format="%.4f"
+    )
+
+    inputs = {
+        "counts": describe_file(args.counts, checksum=True),
+        "bed": None if args.bed is None else describe_file(args.bed, checksum=True),
+        "fasta": None if args.fasta is None else describe_file(args.fasta),
+    }
+    parameters = {"targets": target_config, "qc": qc_config, "normalize": normalize_config}
+    record = build_record("call", args.argv, parameters=parameters, inputs=inputs)
+    write_record(record, output / "provenance_call.json")
+    log.warning(
+        "ifcnv %s stops after normalisation: the panel of normals, segmentation and calls "
+        "are not implemented yet",
+        __version__,
+    )
     return 0
 
 

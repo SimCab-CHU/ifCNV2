@@ -8,6 +8,7 @@ be traced back to the parameters that produced it. Defaults are justified in
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -68,3 +69,62 @@ class CountConfig:
             raise InputError(f"window_gap must be >= 0, got {self.window_gap}")
         if self.sample_names not in ("file", "rg"):
             raise InputError(f"sample_names must be 'file' or 'rg', got {self.sample_names!r}")
+
+
+@dataclass(frozen=True)
+class QCConfig:
+    """Which targets and samples enter the analysis.
+
+    Attributes:
+        min_target_median: Targets whose median count, over the samples that
+            pass, is lower are left out.
+        min_sample_median: Samples whose median count, over the targets not
+            excluded by name, is lower are left out.
+        exclude_samples: Regular expression; samples whose name contains a
+            match are left out (controls, blanks...).
+        exclude_targets: Regular expression; targets whose name contains a
+            match are left out (MSI markers, SNP probes...).
+    """
+
+    min_target_median: float = 20.0
+    min_sample_median: float = 20.0
+    exclude_samples: str | None = None
+    exclude_targets: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.min_target_median < 0 or self.min_sample_median < 0:
+            raise InputError("count thresholds must be >= 0")
+        for pattern in (self.exclude_samples, self.exclude_targets):
+            if pattern is not None:
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise InputError(f"invalid regular expression {pattern!r}: {exc}") from None
+
+
+@dataclass(frozen=True)
+class NormalizeConfig:
+    """How counts become log2 depths comparable across samples.
+
+    Attributes:
+        pseudocount: Added to every count before the logarithm.
+        gc_correction: Remove the GC trend of each sample, when the targets
+            have a GC content.
+        gc_window: Width of the rolling median along GC content, as a fraction
+            of the targets used for the fit.
+        gc_min_window: Narrowest rolling window, in targets; with fewer targets
+            than this, the GC correction is skipped.
+    """
+
+    pseudocount: float = 0.5
+    gc_correction: bool = True
+    gc_window: float = 0.1
+    gc_min_window: int = 15
+
+    def __post_init__(self) -> None:
+        if self.pseudocount <= 0:
+            raise InputError(f"pseudocount must be > 0, got {self.pseudocount}")
+        if not 0 < self.gc_window <= 1:
+            raise InputError(f"gc_window must be in (0, 1], got {self.gc_window}")
+        if self.gc_min_window < 3:
+            raise InputError(f"gc_min_window must be >= 3, got {self.gc_min_window}")

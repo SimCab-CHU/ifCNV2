@@ -13,7 +13,7 @@ samples whose coverage looks normal, and the other samples are compared with the
 | Stage | State |
 |---|---|
 | Target table (BED) and fragment counts (BAM/CRAM) | done |
-| Quality control and normalisation | planned |
+| Quality control and normalisation | done |
 | Intra-run panel of normals (multivariate Isolation Forest) | planned |
 | Noise model | planned |
 | Segmentation over consecutive targets | planned |
@@ -45,6 +45,18 @@ This writes `run42/counts.tsv` (one row per target, one column per sample),
 `run42/count_stats.tsv` (read statistics per sample) and
 `run42/provenance_count.json`. Run `ifcnv count -h` for the options (mapping
 quality, duplicates, CRAM reference, parallel processes).
+
+Analyse the count matrix (this version stops after quality control and
+normalisation):
+
+```bash
+ifcnv call -c run42/counts.tsv -o run42/ --fasta genome.fa --exclude-samples '^NTC'
+```
+
+This writes `qc_targets.tsv` and `qc_samples.tsv` (status of each target and
+sample, and why it was left out), `log2_depth.tsv` (normalised log2 depths) and
+`provenance_call.json`. A count matrix written by ifCNV 0.2 (option `-rm`) has
+no coordinates: give the BED file it was made from with `-b`.
 
 ## Development
 

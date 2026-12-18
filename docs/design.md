@@ -39,7 +39,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | Stage | Module | State |
 |---|---|---|
 | 0. Targets and counts | `targets`, `counts`, `bamcount` | done (section 5) |
-| 1. Quality control and normalisation | `qc`, `normalize` | planned |
+| 1. Quality control and normalisation | `qc`, `normalize` | done (section 6) |
 | 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | planned |
 | 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | planned |
 | 4. Segmentation of consecutive targets (CBS family [5, 6]), empirical null | `segment` | planned |
@@ -139,6 +139,99 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | `-s` (read a reads matrix) | `ifcnv call -c` (stage 1) |
 | `-wC` (bedtools multicov files) | not supported |
 
+## 6. Quality control and normalisation (stage 1)
+
+`ifcnv call` reads a count matrix and, in this development version, stops after
+this stage. It writes `qc_targets.tsv`, `qc_samples.tsv` (with size factors),
+`log2_depth.tsv` and `provenance_call.json`.
+
+### Quality control
+
+Filters, in this order:
+
+1. Names. `--exclude-samples` and `--exclude-targets` take a regular expression
+   searched anywhere in the name. They replace the filters that ifCNV 0.2 applied
+   to every run (targets whose name starts with MSI; samples whose name starts
+   with TN, TP, HD or H2) and its options `-rS` and `-rT`, the latter of which
+   kept the matching targets instead of removing them (audit).
+2. Samples whose median count is below 20 (`--min-sample-median`).
+3. Targets whose median count, over the samples left, is below 20
+   (`--min-target-median`): a failed sample does not take good targets with it.
+
+Why 20: for a Poisson count of mean λ, the standard deviation of log2(count) is
+about 1 / (ln 2 √λ) (delta method), 0.32 at λ = 20. A one-copy loss in a diploid
+region halves the count (log2 ratio -1): about three times that noise, in a
+single target. ifCNV 0.2 kept targets with a mean of 10 (`-min`).
+
+Every target and sample keeps its status (`pass` or the reason it was left
+out), so that the report can list what was not analysed.
+
+On the example run of the ifCNV 0.2 repository (388 targets, 32 samples), 10
+samples are left out with median counts of 4 to 8, against 22 to 28,768 for
+the others, and one target (NF1 exon 1, median 14).
+
+### Size factors
+
+The size factor of a sample is the median, over targets, of its count divided
+by the target's geometric mean over the samples (median of ratios [3]).
+
+- It resists CNVs. When a fraction ε of the targets carries a CNV of large
+  effect, the median of a sample's ratios moves to the 1 / (2 (1 - ε)) quantile
+  of the others: 0.57 standard deviations of the noise for ε = 0.3. Scaling by
+  the total count shifts every unaltered target by -log2(1 + ε (r - 1)) for a
+  copy ratio r: -0.93 for ε = 0.3 and r = 4 (both checked in
+  `tests/test_normalize.py`).
+- On the example run of ifCNV 0.2 (22 samples after quality control), the
+  median log2 ratio of each sample to the median of the others is at most 0.52
+  in absolute value with total-count scaling, as in ifCNV 0.2, and 0.09 with
+  the median of ratios. For N22D01242 (4q12 amplified, 61 targets, median log2
+  ratio +1.83), it is -0.40 and -0.09 outside 4q12.
+- Only autosomal targets are used: the copy number of X and Y differs between
+  samples by design, and that of the mitochondrial genome varies widely.
+- Targets with a zero count in any sample are left out of the estimate, their
+  geometric mean being zero.
+- The residual shift (a fraction of the noise) is for the calling stage to
+  remove, by centring each sample on its targets outside called segments.
+
+### log2 depth
+
+`log2((count + 0.5) / size factor)`. The pseudocount of 0.5, as in voom [18],
+keeps zero counts (homozygous deletions) finite.
+
+### GC correction (optional)
+
+With `--fasta`, the GC fraction of each target is computed and each sample's GC
+trend is removed (`--no-gc-correction` turns this off).
+
+- GC bias differs between samples, so it must be corrected sample by sample,
+  and it is the GC content of the whole fragment that matters most [19]. The
+  GC content of the target is used as a proxy; adding flanks to approach the
+  fragment is a possible refinement for capture panels.
+- Residuals are measured against the run: log2 depth minus the target's median
+  over the samples. A rolling median of the residuals ordered by GC content
+  (window: 10 % of the autosomal targets, at least 15) gives the trend, which
+  is interpolated at every target, centred so as not to change the size
+  factor, and subtracted.
+- CNVkit fits its rolling median to each sample's own log2 depths, before the
+  reference is subtracted [20]. Fitting against the run keeps only the part of
+  the bias that differs between samples, the only part that survives the
+  comparison with a reference built from the same run, and the efficiency of
+  each target, which all samples share, no longer adds variance to the fit.
+- A rolling median resists CNVs that cover less than half of a window. A CNV
+  made of many targets of similar GC content could still bend the curve: the
+  largest correction is logged, and the correction can be turned off.
+
+### ifCNV 0.2 options for this stage
+
+| ifCNV 0.2 | ifCNV 2 |
+|---|---|
+| `-s` (reads matrix) | `ifcnv call -c` |
+| `-min` (mean count per target, default 10) | `--min-target-median` (median, default 20) |
+| (none) | `--min-sample-median` (default 20) |
+| `-rS` | `--exclude-samples` |
+| `-rT` (kept the matching targets) | `--exclude-targets` (removes them) |
+| fixed filters: targets `^MSI`, samples `^TN`, `^TP`, `^HD`, `^H2` | none: use the two patterns |
+
 ## References
 
 1. Cabello-Aguilar S *et al.* ifCNV: A novel isolation-forest-based package to
@@ -174,3 +267,12 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 16. Picard MarkDuplicates documentation. <https://broadinstitute.github.io/picard/command-line-overview.html#MarkDuplicates>
 17. Python documentation, multiprocessing: contexts and start methods.
     <https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods>
+18. Law CW, Chen Y, Shi W, Smyth GK. voom: precision weights unlock linear model
+    analysis tools for RNA-seq read counts. *Genome Biol* 2014;15:R29.
+    [doi:10.1186/gb-2014-15-2-r29](https://doi.org/10.1186/gb-2014-15-2-r29)
+19. Benjamini Y, Speed TP. Summarizing and correcting the GC content bias in
+    high-throughput sequencing. *Nucleic Acids Res* 2012;40:e72.
+    [doi:10.1093/nar/gks001](https://doi.org/10.1093/nar/gks001)
+20. Talevich E, Shain AH, Botton T, Bastian BC. CNVkit: genome-wide copy number
+    detection and visualization from targeted DNA sequencing. *PLoS Comput Biol*
+    2016;12:e1004873. [doi:10.1371/journal.pcbi.1004873](https://doi.org/10.1371/journal.pcbi.1004873)
