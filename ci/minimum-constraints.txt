@@ -1,0 +1,5 @@
+# Lower bounds declared in pyproject.toml, tested by the "minimum-versions" CI job.
+# pandas 2.2.0 warns at import that pyarrow will become required; 2.2.1 removed that warning.
+numpy==1.26.0
+pandas==2.2.1
+pysam==0.22.0

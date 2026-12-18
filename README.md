@@ -1,1 +1,55 @@
-# ifCNV2
+# ifCNV 2
+
+Copy-number variant (CNV) detection in targeted sequencing (amplicon or capture
+panels). Each run provides its own reference: an Isolation Forest selects the
+samples whose coverage looks normal, and the other samples are compared with them.
+
+> **Development version (2.0.0.dev0), not for clinical use.** The published,
+> validated method is ifCNV 0.2 ([SimCab-CHU/ifCNV](https://github.com/SimCab-CHU/ifCNV)),
+> described in Cabello-Aguilar *et al.* 2022 (see [Citation](#citation)).
+
+## Status
+
+| Stage | State |
+|---|---|
+| Target table (BED) and fragment counts (BAM/CRAM) | in progress |
+| Quality control and normalisation | planned |
+| Intra-run panel of normals (multivariate Isolation Forest) | planned |
+| Noise model | planned |
+| Segmentation over consecutive targets | planned |
+| Calls, annotation, germline and somatic profiles | planned |
+| HTML report | planned |
+
+The design choices, and the references behind them, are in
+[docs/design.md](docs/design.md).
+
+## Installation
+
+Python 3.11 or later, on Linux or macOS (pysam publishes no Windows build).
+
+```bash
+git clone https://github.com/SimCab-CHU/ifCNV2.git
+cd ifCNV2
+python -m pip install .
+```
+
+## Development
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest
+ruff check .
+ruff format .
+```
+
+## Citation
+
+Cabello-Aguilar S, Vendrell JA, Van Goethem C, Brousse M, Gozé C, Frantz L,
+Solassol J. ifCNV: A novel isolation-forest-based package to detect copy-number
+variations from various targeted NGS datasets. *Mol Ther Nucleic Acids*.
+2022;30:174-183. [doi:10.1016/j.omtn.2022.09.009](https://doi.org/10.1016/j.omtn.2022.09.009)
+
+## License
+
+GNU General Public License, version 3 or (at your option) any later version.
+See [LICENSE](LICENSE).
