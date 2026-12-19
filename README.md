@@ -7,6 +7,7 @@ samples whose coverage looks normal, and the other samples are compared with the
 > **Development version (2.0.0.dev0), not for clinical use.** The published,
 > validated method is ifCNV 0.2 ([SimCab-CHU/ifCNV](https://github.com/SimCab-CHU/ifCNV)),
 > described in Cabello-Aguilar *et al.* 2022 (see [Citation](#citation)).
+> Version 2 has been evaluated on simulations only (see [Limits](#limits)).
 
 ## Status
 
@@ -19,8 +20,39 @@ samples whose coverage looks normal, and the other samples are compared with the
 | Segmentation over consecutive targets | done |
 | Calls, annotation, germline and somatic profiles | done |
 | HTML report | planned |
+| Validation on samples with known CNVs | planned |
 
-The design choices, and the references behind them, are in
+## How it works
+
+`ifcnv count` counts the fragments of each sample in each target. `ifcnv call`
+then works on the count matrix of one run:
+
+1. **Quality control.** Targets and samples whose median count is below 20 are
+   left out, as are the samples and targets named by `--exclude-samples` and
+   `--exclude-targets`.
+2. **Normalisation.** Counts become log2 depths, each sample scaled by a size
+   factor (the median of ratios, computed on autosomal targets). With
+   `--fasta`, the GC trend of each sample, relative to the other samples of
+   the run, is removed.
+3. **Panel of normals.** An Isolation Forest scores each sample on features of
+   its profile (noise, segments, correlation between neighbouring targets).
+   The samples that score above `--pon-threshold` (0.5) are left out; the
+   others are the reference of the run.
+4. **Noise model.** The variance of each target among the panel of normals,
+   moderated by empirical Bayes, times a noise factor per sample.
+5. **Segmentation.** Each sample is cut into runs of consecutive targets that
+   share one log2 ratio. The model allows for noise correlated between
+   neighbouring targets, and for gene offsets: a block of targets less than
+   100 kb apart (roughly a gene) can move as a whole from sample to sample
+   without a CNV. The penalty of a breakpoint is set by simulation.
+6. **Calls.** Each segment, and each target alone, is tested against the
+   baseline of its sample (the level of its neutral targets). `--alpha` is
+   split in three equal parts: breakpoints, segment levels and single targets.
+   A significant change gets an integer copy number (germline profile) or a
+   class (somatic profile), and flags. Adjacent calls in the same state are
+   merged.
+
+The choices, and the references behind them, are in
 [docs/design.md](docs/design.md).
 
 ## Installation
@@ -30,54 +62,117 @@ Python 3.11 or later, on Linux or macOS (pysam publishes no Windows build).
 ```bash
 git clone https://github.com/SimCab-CHU/ifCNV2.git
 cd ifCNV2
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install .
+ifcnv --version
 ```
+
+## Input files
+
+- **Targets (BED).** Tab-separated, 0-based with the end excluded. Only the
+  first four columns are read: chromosome, start, end and name. `track`,
+  `browser` and `#` lines are skipped. Target names are split on `_`
+  (`--region-sep`): field `--region-field` (default 0) gives the gene, and
+  field `--exon-field`, if given, the exon reported in the calls. For names
+  such as `4q12_PDGFRA_E2_STA101420`, use `--region-field 1 --exon-field 2`.
+- **Alignments.** Indexed BAM or CRAM files; CRAM files need `--reference`.
+  Each sample is named after its file (`S01.bam` gives `S01`) or, with
+  `--sample-names rg`, after the SM field of its read groups.
+- **Count matrix.** `ifcnv call` reads the `counts.tsv` that `ifcnv count`
+  writes: chromosome, start, end and name of each target, then one column per
+  sample. It also reads a matrix written by ifCNV 0.2 (option `-rm`), which has
+  no coordinates: give the BED file it was made from with `-b`.
+- **Optional.** The reference genome (`--fasta`), for the GC correction; the
+  purity of each sample (`--purity`, somatic profile), a TSV file with the
+  columns `sample` and `purity`; features whose names are reported with each
+  call (`--annotation`), a BED file.
+- **Run size.** At least 3 samples must pass quality control. The simulations
+  of `docs/design.md` use runs of 12, 24 and 48 samples, and sensitivity grows
+  with the size of the run (see [Limits](#limits)).
 
 ## Usage
 
-Count fragments per target in indexed BAM or CRAM files:
+Count fragments per target:
 
 ```bash
 ifcnv count -i bams/ -b panel.bed -o run42/
 ```
 
-This writes `run42/counts.tsv` (one row per target, one column per sample),
-`run42/count_stats.tsv` (read statistics per sample) and
-`run42/provenance_count.json`. Run `ifcnv count -h` for the options (mapping
-quality, duplicates, CRAM reference, parallel processes).
+- `-i` takes files, or directories (not searched recursively).
+- Alignments with a mapping quality below 20 (`--min-mapq`) are left out, as
+  are reads flagged as duplicates. Every read of an amplicon starts at a
+  primer, so duplicate marking flags most of an amplicon library: use
+  `--include-duplicates` for amplicon panels (`docs/design.md`, section 5).
+- With tiled amplicons, `--assign best` counts a fragment only in the target
+  it overlaps most.
+- `-p` counts several files in parallel.
 
-Call the CNVs of the run from its count matrix:
+The command writes `counts.tsv`, `count_stats.tsv` (read statistics per
+sample) and `provenance_count.json`.
+
+Call the CNVs of the run:
 
 ```bash
 ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --exclude-samples '^NTC'
 ```
 
-The calls are in `calls.tsv` (one row per call: genes and exons, log2 ratio
-against the sample's baseline with its standard error, adjusted p-value, copy
-number or class, flags) and in `vcf/`, one VCF 4.4 file per sample, whose
-filters are the flags that put a call in doubt. `--alpha` (0.05) is the
-probability that a sample without CNV gets a call: in simulations, it holds
-for the samples of the panel of normals, while those outside it get 4 to 9
-times as many false calls (`docs/design.md`, section 10). `--profile somatic` gives
-classes from log2 thresholds, after a correction for the purity of each sample
-if one is given (`--purity`, a TSV file with the columns `sample` and
-`purity`). Write `--thresholds=-1.1,-0.25,0.2,0.7` with `=`, as the value
-starts with a minus sign. `genes.tsv` gives the level of every gene of every
-sample, and `samples.tsv` the baseline, tests and flags of each sample.
+- `--profile germline` gives each call an integer copy number.
+  `--profile somatic` gives it a class from log2 thresholds (`--thresholds`,
+  CNVkit's defaults), after a correction for the purity of the sample if one
+  is given. Write `--thresholds=-1.1,-0.25,0.2,0.7` with `=`, as the value
+  starts with a minus sign.
+- `--alpha` (0.05) is the probability that a sample without CNV gets a call.
+  In simulations, it holds for the samples of the panel of normals, while
+  those outside it get 4 to 9 times as many false calls (`docs/design.md`,
+  section 10).
+- `ifcnv call -h` lists the other options.
 
-The command also writes `qc_targets.tsv` and `qc_samples.tsv` (status of each target and
-sample, and why it was left out), `log2_depth.tsv` (normalised log2 depths),
-`pon.tsv` (features and anomaly score of each sample, whether it is in the
-panel of normals, its noise factor and its number of breakpoints), `log2_ratio.tsv` (log2 depths relative
-to the panel of normals), `noise_targets.tsv` (noise of each target),
-`z_score.tsv` (log2 ratios divided by their standard deviation),
-`correlation.tsv` (correlation between neighbouring targets: of their z-scores, and of the noise within genes),
-`offsets.tsv` (standard deviation of the offset of each gene, by which a whole
-gene moves from sample to sample without a CNV), `segments.tsv` (runs of
-consecutive targets that share one log2 ratio, with its standard error, gene
-offsets included, t-statistic and test against the sample's baseline) and
-`provenance_call.json`. A count matrix written by ifCNV 0.2 (option `-rm`) has
-no coordinates: give the BED file it was made from with `-b`.
+## Outputs
+
+`ifcnv call` writes, in the output directory:
+
+| File | Content |
+|---|---|
+| `calls.tsv` | One row per call: sample, coordinates, first and last target, genes and exons, log2 ratio against the baseline of the sample with its standard error, t-statistic and degrees of freedom, adjusted p-value, copy number with its 95 % interval (germline) or class (somatic), flags |
+| `vcf/<sample>.vcf` | The calls of each sample in VCF 4.4 (`<DEL>`, `<DUP>`); the flags that put a call in doubt are its filters |
+| `genes.tsv` | Level of every gene in every sample |
+| `samples.tsv` | Baseline, tests and flags of each sample |
+| `segments.tsv` | Segments of each sample: log2 ratio, standard error (gene offsets included), t-statistic and test against the baseline |
+| `pon.tsv` | Features and anomaly score of each sample, whether it is in the panel of normals, its noise factor and its number of breakpoints |
+| `qc_targets.tsv`, `qc_samples.tsv` | Status of each target and sample, and why it was left out |
+| `log2_depth.tsv`, `log2_ratio.tsv`, `z_score.tsv` | Normalised log2 depths, log2 ratios to the panel of normals, and these ratios divided by their standard deviation |
+| `noise_targets.tsv`, `correlation.tsv`, `offsets.tsv` | Noise of each target, correlation between neighbouring targets, and standard deviation of the offset of each gene |
+| `provenance_call.json` | Version, command line, settings, input files (with the SHA-256 of the count matrix), dependencies and summary results |
+
+Flags of the calls:
+
+| Flag | VCF filter | Meaning |
+|---|---|---|
+| `noisy` | yes | The noise factor of the sample is above `--max-noise-factor` (2) |
+| `hypervariable` | yes | Most targets of the call are hypervariable |
+| `recurrent` | yes | Calls of the same type overlap this one in at least `--recurrent-samples` (3) samples, its own included |
+| `baseline` | yes | The baseline of the sample covers less than half of its autosomal targets |
+| `unstable` | yes | The baseline of the sample did not converge |
+| `uncentred` | yes | No baseline: the level is tested against the centre of the normalisation |
+| `intermediate` | no | Germline profile: the copy number is more than 0.25 from the nearest integer, with a confidence interval that excludes that integer (mosaicism, or a wrong baseline) |
+| `single_target` | no | The call covers one target |
+| `pon_member` | no | The sample is in the panel of normals |
+
+## Limits
+
+In the simulations of `docs/design.md` (section 10), at `--alpha 0.05`:
+
+- A loss of one copy is found in 49 % (one target) to 98 % (ten targets) of
+  cases in runs of 12 and 24 samples, and in 84 to 98 % in runs of 48.
+- A gain of one copy is harder to find: 10 to 68 % in runs of 12 and 24, and 28
+  to 83 % in runs of 48.
+- Samples outside the panel of normals get 4 to 9 times as many false calls as
+  those inside it.
+- Gene offsets as large as the change hide it.
+
+These panels are simulated: the method has not yet been validated on samples
+with known CNVs.
 
 ## Development
 
