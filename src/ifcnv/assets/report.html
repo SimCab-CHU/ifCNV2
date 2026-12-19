@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="ifCNV">
+<title>{{TITLE}}</title>
+<style>
+{{STYLE}}
+</style>
+</head>
+<body>
+<div class="viz-root" id="app">
+<main>
+  <header class="page-header">
+    <h1 id="title">ifCNV report</h1>
+    <p class="subtitle" id="subtitle"></p>
+    <p class="notice" role="note">
+      <span class="notice-icon" aria-hidden="true">!</span>
+      <span><strong>Development version, not for clinical use.</strong>
+      ifCNV 2 has been evaluated on simulations only.</span>
+    </p>
+  </header>
+
+  <section class="card" aria-labelledby="summary-title">
+    <h2 id="summary-title" class="visually-hidden">Summary</h2>
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section class="card" aria-labelledby="calls-title">
+    <h2 id="calls-title">Calls</h2>
+    <div class="filters" id="call-filters">
+      <label>Sample <select id="call-sample"></select></label>
+      <label class="check"><input type="checkbox" id="call-pass"> PASS only</label>
+      <label>Search <input type="search" id="call-search" placeholder="gene, exon, flag"></label>
+      <span class="count" id="call-count"></span>
+    </div>
+    <p class="hint" id="call-hint">Select a call to show it below. Filters are the flags that put a call in doubt.</p>
+    <div class="table-wrap"><table class="data" id="calls-table"></table></div>
+    <p class="empty" id="calls-empty" hidden>No call in this run.</p>
+  </section>
+
+  <section class="card" aria-labelledby="sample-title" id="sample-section">
+    <h2 id="sample-title">Samples</h2>
+    <div class="filters">
+      <button type="button" id="sample-prev" aria-label="Previous sample">&#8249;</button>
+      <label>Sample <select id="sample-select"></select></label>
+      <button type="button" id="sample-next" aria-label="Next sample">&#8250;</button>
+    </div>
+    <p class="info" id="sample-info"></p>
+
+    <figure class="chart">
+      <figcaption>
+        <span class="chart-title" id="profile-title">Profile</span>
+        <span class="legend" id="profile-legend"></span>
+      </figcaption>
+      <p class="chart-note">log2 ratio of each target against the baseline of the sample, in genomic order;
+        lines are segments. Hover or use the arrow keys for values; click a target to show its gene below.</p>
+      <canvas id="profile" class="profile" tabindex="0"></canvas>
+      <details class="table-view">
+        <summary>Table: segments of this sample</summary>
+        <div class="table-wrap"><table class="data" id="segments-table"></table></div>
+      </details>
+    </figure>
+
+    <figure class="chart">
+      <figcaption>
+        <span class="chart-title" id="region-title">Region</span>
+        <span class="legend" id="region-legend"></span>
+      </figcaption>
+      <p class="chart-note" id="region-note"></p>
+      <canvas id="region" class="region" tabindex="0"></canvas>
+      <details class="table-view">
+        <summary>Table: values in this region</summary>
+        <div class="table-wrap"><table class="data" id="region-table"></table></div>
+      </details>
+    </figure>
+  </section>
+
+  <section class="card" aria-labelledby="qc-title">
+    <h2 id="qc-title">Quality control</h2>
+    <h3>Samples</h3>
+    <div class="table-wrap"><table class="data" id="qc-samples"></table></div>
+    <details>
+      <summary id="qc-targets-summary">Targets left out</summary>
+      <div class="table-wrap"><table class="data" id="qc-targets"></table></div>
+    </details>
+    <details>
+      <summary id="hypervariable-summary">Hypervariable targets</summary>
+      <p id="hypervariable"></p>
+    </details>
+  </section>
+
+  <section class="card" aria-labelledby="run-title">
+    <h2 id="run-title">Run</h2>
+    <dl class="details" id="run-details"></dl>
+    <details>
+      <summary>Settings</summary>
+      <pre id="run-settings"></pre>
+    </details>
+    <details>
+      <summary>Dependencies</summary>
+      <pre id="run-dependencies"></pre>
+    </details>
+  </section>
+
+  <footer id="footer"></footer>
+</main>
+<div class="tooltip" id="tooltip" aria-hidden="true" hidden></div>
+</div>
+<script type="application/json" id="ifcnv-data">{{DATA}}</script>
+<script>
+{{SCRIPT}}
+</script>
+</body>
+</html>

@@ -44,7 +44,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | done (section 8) |
 | 4. Segmentation of consecutive targets: optimal partitioning [26] under a Gauss-Markov model of the noise with gene offsets, penalty calibrated by simulation | `segment` | done (section 9) |
 | 5. Calls and annotation; germline and somatic profiles | `call` | done (section 10) |
-| 6. Self-contained HTML report | `report` | planned |
+| 6. Self-contained HTML report | `report` | done (section 11) |
 
 ## 4. Packaging
 
@@ -1423,6 +1423,86 @@ with `--alpha`, `--profile`, `--purity`, `--thresholds`,
 `--max-noise-factor`, `--recurrent-samples`, `--annotation`,
 `--exon-field` and `--vcf`.
 
+## 11. Report (stage 6)
+
+`ifcnv call` writes `report.html` (`--no-report` to skip it). The report
+shows the results of the run for review. It computes nothing: every value
+comes from the stages above, and the TSV and VCF files remain the outputs to
+keep and to parse.
+
+### One file, no network
+
+ifCNV 0.2 writes `run.html` and one page per CNV, each with plotly.js
+embedded, next to a copied `ressources` folder: 13 MB for the three CNVs of
+its example (`examples/output_chromArm`, 3.7 MB per CNV page). Version 2
+writes one file that carries its data and its code, and draws its charts on
+HTML canvas elements, without a library. It makes no network request, so it
+opens offline, can be attached to a record or archived with the run, and
+does not depend on a server that may change.
+
+| Run | Samples | Targets | Size | Opened in |
+|---|---|---|---|---|
+| Small synthetic run: 4 chromosomes, 12 genes of 10 targets | 16 | 120 | 0.09 MB | 0.08 s |
+| Example run of ifCNV 0.2 | 32 (22 analysed) | 388 (387 analysed) | 0.19 MB | 0.09 s |
+| Large synthetic run: 22 autosomes, genes of 20 targets | 48 | 20,000 | 11.7 MB | 0.3 s |
+
+Times measured in headless Chromium (Playwright), the only browser the
+report has been tested in. With 20,000 targets, changing sample redraws both
+charts in about 10 ms. The size grows with samples × targets, about 12 bytes
+per target and sample: log2 ratios are rounded to 3 decimals and z-scores to
+1 in the page only.
+
+The data are embedded as JSON in a `<script type="application/json">`
+element, with `<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026`.
+The HTML standard restricts the sequences `<!--`, `<script` and `</script`
+in the text of a script element and advises escaping them [47]; with this
+escaping, no sample or target name can end the element. The page inserts
+names as text (`textContent`), never as HTML [48]. `tests/test_report.py`
+checks both, and that the page refers to no external resource.
+
+### Content
+
+- **Summary**: samples and targets analysed, size of the panel of normals,
+  calls and how many pass the filters.
+- **Calls**: one row per call, sortable, filtered by sample, by PASS and by
+  text (gene, exon, flag). The columns needed to read a call come first, so
+  that they stay in view on a narrow screen. Selecting a call shows its
+  sample and its region.
+- **Profile of a sample**: the log2 ratio of each target against the
+  baseline of the sample (section 10), in genomic order, with the segments
+  (section 9) and the calls. The vertical scale is fixed, −2 to 1.5 in the
+  germline profile and −2.5 to 2.5 in the somatic profile, so that profiles
+  compare from one sample to the next; values beyond it are drawn as
+  triangles at the edge. In the germline profile, dashed lines mark one and
+  three copies (log2 ratios −1 and log2(3/2) = 0.58).
+- **Region**: the genes of the selected call, or of a target clicked in the
+  profile, with 3 targets on each side (at most 400 targets), in every sample
+  of the run: the sample as a thick line, the other samples as thin grey
+  lines. A change specific to the sample stands apart from the variation of
+  the run at these targets.
+- **Quality control**: status, counts, membership of the panel of normals,
+  anomaly score, noise factor and calls of each sample; targets left out;
+  hypervariable targets.
+- **Run**: version, command line, input files with their SHA-256, panel of
+  normals, priors, breakpoint penalty and settings, from
+  `provenance_call.json`.
+
+Losses are red and gains blue. Colour is never the only cue: the table and
+the title of a chart name the change, and the values of each point are in
+its tooltip. The calls that do not pass the filters are drawn lighter, with
+hollow points. Each chart has a table of its values (segments of the sample,
+values of the region) and answers the keyboard: the arrow keys move from
+target to target (with Shift, by 10), Enter shows the gene of a target in
+the profile, Escape hides the values. The page follows the light or dark
+colour scheme of the system.
+
+### Limits
+
+- The profile draws every target of the sample: 20,000 targets remain
+  readable as a cloud, but single-target changes are then easier to find in
+  the table of calls than in the chart.
+- The report has been tested in Chromium only.
+
 ## References
 
 1. Cabello-Aguilar S *et al.* ifCNV: A novel isolation-forest-based package to
@@ -1549,3 +1629,11 @@ with `--alpha`, `--profile`, `--purity`, `--thresholds`,
     [doi:10.1093/bioinformatics/btr330](https://doi.org/10.1093/bioinformatics/btr330)
 46. The Variant Call Format specification, version 4.4.
     <https://samtools.github.io/hts-specs/VCFv4.4.pdf>
+47. WHATWG. HTML Living Standard, section "Restrictions for contents of
+    `script` elements" (scripting).
+    <https://html.spec.whatwg.org/multipage/scripting.html> (read in the
+    source of the standard, <https://github.com/whatwg/html>).
+48. OWASP Cheat Sheet Series. Cross Site Scripting Prevention Cheat Sheet,
+    section "Safe Sinks".
+    <https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html>
+    (read in its source, <https://github.com/OWASP/CheatSheetSeries>).

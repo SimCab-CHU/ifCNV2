@@ -19,7 +19,7 @@ samples whose coverage looks normal, and the other samples are compared with the
 | Noise model | done |
 | Segmentation over consecutive targets | done |
 | Calls, annotation, germline and somatic profiles | done |
-| HTML report | planned |
+| HTML report | done |
 | Validation on samples with known CNVs | planned |
 
 ## How it works
@@ -52,8 +52,9 @@ then works on the count matrix of one run:
    class (somatic profile), and flags. Adjacent calls in the same state are
    merged.
 
-The choices, and the references behind them, are in
-[docs/design.md](docs/design.md).
+The results are written as tables, one VCF file per sample and an HTML
+report (see [Outputs](#outputs)). The choices, and the references behind
+them, are in [docs/design.md](docs/design.md).
 
 ## Installation
 
@@ -126,6 +127,7 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
   In simulations, it holds for the samples of the panel of normals, while
   those outside it get 4 to 9 times as many false calls (`docs/design.md`,
   section 10).
+- `--no-report` skips the HTML report, and `--no-vcf` the VCF files.
 - `ifcnv call -h` lists the other options.
 
 ## Outputs
@@ -134,6 +136,7 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
 
 | File | Content |
 |---|---|
+| `report.html` | The run in one page, to read in a browser: the calls with their filters, the profile of each sample, the targets of a call in every sample of the run, quality control and provenance (see below) |
 | `calls.tsv` | One row per call: sample, coordinates, first and last target, genes and exons, log2 ratio against the baseline of the sample with its standard error, t-statistic and degrees of freedom, adjusted p-value, copy number with its 95 % interval (germline) or class (somatic), flags |
 | `vcf/<sample>.vcf` | The calls of each sample in VCF 4.4 (`<DEL>`, `<DUP>`); the flags that put a call in doubt are its filters |
 | `genes.tsv` | Level of every gene in every sample |
@@ -144,6 +147,13 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
 | `log2_depth.tsv`, `log2_ratio.tsv`, `z_score.tsv` | Normalised log2 depths, log2 ratios to the panel of normals, and these ratios divided by their standard deviation |
 | `noise_targets.tsv`, `correlation.tsv`, `offsets.tsv` | Noise of each target, correlation between neighbouring targets, and standard deviation of the offset of each gene |
 | `provenance_call.json` | Version, command line, settings, input files (with the SHA-256 of the count matrix), dependencies and summary results |
+
+`report.html` holds its data and its code: it needs no network and no other
+file, so it can be attached or archived with the run. It weighs 0.2 MB for
+the example run of ifCNV 0.2 (22 samples, 387 targets) and 12 MB for 48
+samples and 20,000 targets, and opens in under a second in Chromium, the only
+browser it has been tested in. The values it shows come from the files
+below, which keep full precision (`docs/design.md`, section 11).
 
 Flags of the calls:
 

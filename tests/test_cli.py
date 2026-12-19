@@ -157,6 +157,26 @@ def test_call_command(tmp_path, toy_bed):
     assert record["parameters"]["call"]["profile"] == "germline"
     assert record["parameters"]["call"]["alpha"] == 0.05
 
+    page = (output / "report.html").read_text(encoding="utf-8")
+    data = embedded_data(page)
+    assert data["meta"]["run"] == "out"
+    assert data["meta"]["profile"] == "germline"
+    assert data["samples"]["name"] == pon.index.tolist()
+    assert data["samples"]["in_pon"] == pon["in_pon"].tolist()
+    assert data["targets"]["name"] == ratio["name"].tolist()
+    assert len(data["ratio"]) == 5
+    assert all(len(column) == 5 for column in data["ratio"])
+    assert len(data["calls"]["sample"]) == len(calls)
+    assert len(data["segments"]["sample"]) == len(segments)
+    assert data["qc"]["samples"]["name"] == samples.index.tolist()
+    assert data["record"]["argv"] == record["argv"]
+
+
+def embedded_data(page: str) -> dict:
+    start = page.index('<script type="application/json" id="ifcnv-data">')
+    start = page.index(">", start) + 1
+    return json.loads(page[start : page.index("</script>", start)])
+
 
 def test_call_somatic_profile(tmp_path, toy_bed):
     matrix = toy_matrix(tmp_path, toy_bed)
@@ -165,8 +185,9 @@ def test_call_somatic_profile(tmp_path, toy_bed):
     output = tmp_path / "out"
     arguments = ["call", "-c", str(matrix), "-o", str(output), "-q", "--profile", "somatic"]
     options = ["--purity", str(purity), "--no-vcf", "--exclude-samples", "^NTC", "--alpha", "0.01"]
-    status = main([*arguments, *options])
+    status = main([*arguments, *options, "--no-report"])
     assert status == 0
+    assert not (output / "report.html").exists()
     called = pd.read_csv(output / "samples.tsv", sep="\t", index_col="sample")
     assert called.loc["S0", "purity"] == 0.5
     assert np.isnan(called.loc["S1", "purity"])

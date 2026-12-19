@@ -227,10 +227,11 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         help="call the copy-number variants of a run from its count matrix",
         description=(
             "Call the copy-number variants of one run from its count matrix. Writes "
-            "calls.tsv, one VCF file per sample (vcf/), genes.tsv, samples.tsv, "
-            "segments.tsv, and the intermediate tables qc_targets.tsv, qc_samples.tsv, "
-            "log2_depth.tsv, pon.tsv, log2_ratio.tsv, noise_targets.tsv, z_score.tsv, "
-            "correlation.tsv and offsets.tsv, with provenance_call.json."
+            "calls.tsv, one VCF file per sample (vcf/), an HTML report (report.html), "
+            "genes.tsv, samples.tsv, segments.tsv, and the intermediate tables "
+            "qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, pon.tsv, log2_ratio.tsv, "
+            "noise_targets.tsv, z_score.tsv, correlation.tsv and offsets.tsv, with "
+            "provenance_call.json."
         ),
     )
     parser.add_argument(
@@ -396,6 +397,12 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="write one VCF 4.4 file per sample, in vcf/ (default: on)",
+    )
+    calls.add_argument(
+        "--report",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="write report.html, a self-contained HTML report of the run (default: on)",
     )
 
     segmentation = parser.add_argument_group("segmentation")
@@ -563,6 +570,21 @@ def run_call(args: argparse.Namespace) -> int:
     }
     record = build_record("call", args.argv, parameters=parameters, inputs=inputs, results=results)
     write_record(record, output / "provenance_call.json")
+    if args.report:
+        from ifcnv.report import report_data, write_report
+
+        data = report_data(
+            targets=kept.targets,
+            qc=qc,
+            pon=pon,
+            noise=noise,
+            segmentation=segmentation,
+            result=result,
+            record=record,
+            target_config=target_config,
+            run_name=output.resolve().name,
+        )
+        write_report(output / "report.html", data)
     return 0
 
 

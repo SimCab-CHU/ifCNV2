@@ -835,12 +835,15 @@ class CallResult:
         genes: One row per sample and gene (region of the target names): the
             level of the gene against the baseline, without a correction for
             multiple tests.
+        bounds: Positions, in the target table, of the first and last targets
+            of each call (one row per row of ``calls``).
     """
 
     calls: pd.DataFrame
     segments: pd.DataFrame
     samples: pd.DataFrame
     genes: pd.DataFrame
+    bounds: np.ndarray
 
 
 def _test_levels(
@@ -1180,12 +1183,14 @@ def call_run(
     calls = pd.DataFrame(call_rows)
     if calls.empty:
         calls = pd.DataFrame(columns=list(CALL_COLUMNS))
+        bounds = np.empty((0, 2), dtype=np.intp)
     else:
         _annotate(calls, targets, target_config, hypervariable, annotation)
         _flag_recurrent(calls, config.recurrent_samples)
         calls = calls.sort_values(["sample", "first", "source"], kind="stable").reset_index(
             drop=True
         )
+        bounds = calls[["first", "last"]].to_numpy(dtype=np.intp)
         calls = calls[list(CALL_COLUMNS)]
     sample_table = pd.DataFrame(sample_rows).set_index("sample")
     counts = calls["sample"].value_counts() if len(calls) else pd.Series(dtype=int)
@@ -1201,7 +1206,9 @@ def call_run(
         int((calls["source"] == "target").sum()) if len(calls) else 0,
         int(((sample_table["calls"] > 0) & sample_table["in_pon"]).sum()),
     )
-    return CallResult(calls=calls, segments=segment_table, samples=sample_table, genes=gene_table)
+    return CallResult(
+        calls=calls, segments=segment_table, samples=sample_table, genes=gene_table, bounds=bounds
+    )
 
 
 def _call_record(
