@@ -1470,11 +1470,14 @@ checks both, and that the page refers to no external resource.
   sample and its region.
 - **Profile of a sample**: the log2 ratio of each target against the
   baseline of the sample (section 10), in genomic order, with the segments
-  (section 9) and the calls. The vertical scale is fixed, −2 to 1.5 in the
-  germline profile and −2.5 to 2.5 in the somatic profile, so that profiles
-  compare from one sample to the next; values beyond it are drawn as
-  triangles at the edge. In the germline profile, dashed lines mark one and
-  three copies (log2 ratios −1 and log2(3/2) = 0.58).
+  (section 9) and the calls. The vertical scale is the same for every
+  sample, −2 to 1.5 in the germline profile and −2.5 to 2.5 in the somatic
+  profile, so that profiles compare from one sample to the next. It widens
+  to the levels of the calls of the sample, up to −4 and 3, so that an
+  amplification or a loss of both copies keeps its height; values beyond
+  the scale are drawn as triangles at the edge. In the germline profile,
+  dashed lines mark one and three copies (log2 ratios −1 and
+  log2(3/2) = 0.58).
 - **Region**: the genes of the selected call, or of a target clicked in the
   profile, with 3 targets on each side (at most 400 targets), in every sample
   of the run: the sample as a thick line, the other samples as thin grey

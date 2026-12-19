@@ -571,7 +571,19 @@
   }
 
   // ------------------------------------------------------------ profile chart
-  const profileRange = germline ? [-2, 1.5] : [-2.5, 2.5];
+  // The same scale for every sample, widened to show the level of its calls
+  // (an amplification or a deletion of both copies), up to a limit.
+  const PROFILE_RANGE = germline ? [-2, 1.5] : [-2.5, 2.5];
+  const PROFILE_LIMIT = [-4, 3];
+  function profileRange(s) {
+    let [lo, hi] = PROFILE_RANGE;
+    for (const i of callsOf[s]) {
+      if (!isNum(C.log2[i])) continue;
+      lo = Math.min(lo, Math.max(PROFILE_LIMIT[0], Math.floor((C.log2[i] - 0.25) * 2) / 2));
+      hi = Math.max(hi, Math.min(PROFILE_LIMIT[1], Math.ceil((C.log2[i] + 0.25) * 2) / 2));
+    }
+    return [lo, hi];
+  }
   let profileGeometry = null;
   function drawProfile() {
     const canvas = document.getElementById("profile");
@@ -581,11 +593,11 @@
     const pw = Math.max(10, width - m.left - m.right);
     const ph = Math.max(10, height - m.top - m.bottom);
     const step = pw / Math.max(1, nT);
-    const [lo, hi] = profileRange;
+    const s = state.sample;
+    const [lo, hi] = profileRange(s);
     const x = (t) => m.left + (t + 0.5) * step;
     const y = (v) => m.top + ((hi - Math.max(lo, Math.min(hi, v))) / (hi - lo)) * ph;
     profileGeometry = { m, pw, ph, step, x, y, lo, hi };
-    const s = state.sample;
     const { call: callMap } = maps();
 
     chroms.forEach((c, k) => {
@@ -605,7 +617,7 @@
       ctx.fillStyle = passes(i) ? color : alpha(color, 0.45);
       const bar = state.call === i ? 5 : 3;
       ctx.fillRect(xa, m.top - bar - 2, w, bar);
-      const label = (C.genes[i] ? C.genes[i] + " " : "") + changeLabel(i).toLowerCase();
+      const label = (C.genes[i] ? C.genes[i].split(",").join(", ") + " " : "") + changeLabel(i).toLowerCase();
       ctx.font = FONT;
       if (ctx.measureText(label).width + 4 < Math.max(w, 0)) {
         ctx.fillStyle = colors.secondary;
