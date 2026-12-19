@@ -43,7 +43,7 @@ code around it and replaces the steps that an audit of ifCNV 0.2.2 (December
 | 2. Intra-run PoN: multivariate Isolation Forest on per-sample features [2] | `pon` | done (section 7) |
 | 3. Noise model: per-target variance moderated by empirical Bayes [4] | `noise` | done (section 8) |
 | 4. Segmentation of consecutive targets: optimal partitioning [26] under a Gauss-Markov model of the noise with gene offsets, penalty calibrated by simulation | `segment` | done (section 9) |
-| 5. Calls and annotation; germline and somatic profiles | `call` | planned |
+| 5. Calls and annotation; germline and somatic profiles | `call` | done (section 10) |
 | 6. Self-contained HTML report | `report` | planned |
 
 ## 4. Packaging
@@ -189,8 +189,9 @@ by the target's geometric mean over the samples (median of ratios [3]).
   samples by design, and that of the mitochondrial genome varies widely.
 - Targets with a zero count in any sample are left out of the estimate, their
   geometric mean being zero.
-- The residual shift (a fraction of the noise) is for the calling stage to
-  remove, by centring each sample on its targets outside called segments.
+- The calling stage removes the residual shift (a fraction of the noise) by
+  centring each sample on its targets outside significant segments
+  (section 10).
 
 ### log2 depth
 
@@ -233,8 +234,8 @@ trend is removed (`--no-gc-correction` turns this off).
 
 ## 7. Panel of normals (stage 2)
 
-`ifcnv call` now continues with the selection of the panel of normals (PoN) and
-stops after it. It adds `pon.tsv` (features, anomaly score, PoN membership and X
+`ifcnv call` continues with the selection of the panel of normals (PoN). It
+adds `pon.tsv` (features, anomaly score, PoN membership and X
 dosage group of each sample) and `log2_ratio.tsv` (log2 depth minus the PoN
 reference, for every target and sample).
 
@@ -362,8 +363,9 @@ them. Fraction of each kind of sample left out of the PoN, over 20 replicates:
   all its samples when it has fewer than two members. A sample alone in its
   group gets no X or Y ratio, with a warning.
 - A change of a whole X in one sample moves that sample to the other group and
-  is not seen; changes of part of X are. Y targets in samples without a Y, and
-  Y calls in general, are left to the calling stage.
+  is not seen; changes of part of X are. The calling stage tests X and Y
+  against the baseline of each sample, with the ploidy of its group
+  (section 10).
 
 ### Example run of ifCNV 0.2
 
@@ -519,7 +521,7 @@ little (section 7), but a flagged target would leave the analysis, and the
 exons it covers with it. In this version, no target is removed at this stage:
 the noise model protects itself from hypervariable targets (own variance),
 and reports them (q < 0.05). Recurrent single-target events, the signature of
-dropouts, are left to the calling stage.
+dropouts, are flagged by the calling stage (`recurrent`, section 10).
 
 ### Example run of ifCNV 0.2
 
@@ -546,7 +548,7 @@ Version 2 replaces both with z-scores and the segmentation of the next stage.
 
 ## 9. Segmentation (stage 4)
 
-`ifcnv call` continues with the segmentation and stops after it. It adds
+`ifcnv call` continues with the segmentation. It adds
 `segments.tsv` (the segments of every sample), `correlation.tsv` (the
 correlation between the noise of each pair of neighbouring targets),
 `offsets.tsv` (the offset variance of each gene) and two columns to
@@ -754,8 +756,8 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
 ### Penalty
 
 - β is calibrated by simulation, so that a sample without CNV whose noise
-  follows the model gets at least one breakpoint with probability α (option
-  `--segment-alpha`, 0.05 by default). Profiles without CNV are drawn from
+  follows the model gets at least one breakpoint with probability α (α/3 of
+  the option `--alpha` of `ifcnv call`, 0.05/3 by default: section 10). Profiles without CNV are drawn from
   the model: an offset of variance τ_b² per block, plus the chain within
   blocks, with the ρ of the run and the standard deviations σ_t of a sample
   of factor 1. A sample's factor k_j scales its noise within blocks, not its
@@ -786,8 +788,7 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
   standard deviation when they are correlated (√β = 3.6 at the end of a
   chromosome). A heterozygous deletion of one amplicon whose noise is 0.24
   (log2), between uncorrelated neighbours, is a deviation of 4.2: it will
-  usually be missed. Such events are left to the calling stage, which can
-  test single targets.
+  usually be missed. The calling stage tests single targets (section 10).
 
 ### Outputs
 
@@ -1048,8 +1049,8 @@ genes).
 - Other segments with |t| ≥ 4: BRCA2 exon 2 lost in D22D01255T (one target,
   −4.97, t = −7.3), and in X22D00867, whose noise factor is 6.6, losses of
   BRCA2 exons 2-3 (−2.70, t = −4.3), exon 11 (−5.85, −6.3) and NF1 exon 43
-  (−4.60, −5.0). X22D00867 has 12 breakpoints, was 9: the calling stage will
-  need a rule for such samples. P22D01258 has 7, was 6.
+  (−4.60, −5.0). X22D00867 has 12 breakpoints, was 9: the calling stage
+  flags the calls of such samples `noisy` (section 10). P22D01258 has 7, was 6.
 - Residual autocorrelation: −0.10 to 0.15, was −0.11 to 0.13.
 
 ### ifCNV 0.2 options for this stage
@@ -1057,8 +1058,369 @@ genes).
 ifCNV 0.2 has no segmentation: within an aberrant sample, a one-dimensional
 Isolation Forest flags targets, and a localisation score (`-sT`) summarises
 them per region. Version 2 replaces both with this stage. Its options:
-`--segment-alpha` (α), `--simulations` (number of simulated profiles) and
-`--seed` (shared with the Isolation Forest).
+`--alpha` (of which the breakpoints get a third, section 10), `--simulations`
+(number of simulated profiles) and `--seed` (shared with the Isolation
+Forest).
+
+## 10. Calls (stage 5)
+
+`ifcnv call` now goes on to the calls. It adds `calls.tsv` (one row per
+call), one VCF file per sample in `vcf/`, `genes.tsv` (the level of every
+gene of every sample), `samples.tsv` (the baseline, the tests and the flags of
+each sample) and, to `segments.tsv`, the test of each segment against the
+baseline of its sample (`log2_recentred`, `se_recentred`, `t_recentred`,
+`df_recentred`, `offset_members`, `p_adjusted`, `significant`). The option
+`--profile` (`germline` or `somatic`) is required. Under `results`,
+`provenance_call.json` records the number of calls, of samples with a call
+and of PoN members with a call.
+
+### Error rate of a sample
+
+A laboratory reports each sample on its own: the error that matters is a
+call in a sample without CNV, whose probability is set by `--alpha` (0.05 by
+default). It is split in three equal parts (Bonferroni [38]):
+
+- breakpoints: the penalty of the segmentation gives a sample without CNV a
+  breakpoint with probability α/3 (section 9);
+- levels of segments: each segment is tested against the baseline of its
+  sample, with Bonferroni over its K segments, p_adjusted = min(1, 3Kp);
+- single targets: each target of a run of neutral targets is tested against
+  the others, with Bonferroni over the n targets tested, p_adjusted =
+  min(1, 3np).
+
+In a sample without CNV, the segmentation finds no breakpoint with
+probability 1 − α/3. Its segments are then its chromosomes, fixed in
+advance, and each family of tests makes a false call with probability α/3 at
+most: a false call has probability α at most. The argument holds under the
+noise model of sections 8 and 9, estimated from the PoN members. The
+simulations below check it on counts: it holds for the PoN members, but not
+for the samples outside the PoN, whose gene offsets are larger than those of
+the members it is estimated from.
+In a sample with breakpoints, the segments are chosen from the data that
+test them, and their tests are optimistic [40]: `p_adjusted` then ranks the
+calls of that sample rather than giving their error rate. The penalty needs
+at least 5 simulated profiles above it: `--simulations` is 1000 by default,
+or 15/α if that is more (1500 for α = 0.01).
+
+The tests of a sample are few (a few segments, a few hundred targets), and
+the error to avoid is a false call in a patient's report, not a share of
+false calls over the run: hence a family-wise error rate rather than a false
+discovery rate [25].
+
+### Baseline
+
+The median-of-ratios normalisation centres each sample on its median target
+(section 6), which a large CNV moves (N22D01242: −0.09 outside 4q12). Each
+sample is therefore centred again on its own neutral targets, as CNVkit's
+`call --center` does [20, 41]:
+
+- The baseline of a sample is the level (below) of its autosomal targets
+  outside significant segments.
+- It is found by iteration. The first one leaves out the segments that are
+  significant against 0, by the t of section 9 with the same Bonferroni
+  correction. Every segment is tested against it, the baseline is computed
+  again without the significant segments, and so on until they no longer
+  change (`converged`; after 10 iterations, the flag `unstable`).
+- `neutral_share` is the share of the autosomal targets of the sample that
+  make its baseline. Below 0.5, the sample gets the flag `baseline`: most of
+  its targets are in significant segments, and its copy numbers rest on the
+  others.
+- X and Y targets never enter the baseline; they are tested against it, with
+  their own ploidy (below).
+- A sample left without any autosomal neutral target is tested against 0
+  (flag `uncentred`).
+
+### Level of a segment
+
+The level of a set of targets in a sample is the generalised least squares
+(GLS) mean of the model of section 9. In each block b, the part of the set
+has the GLS mean cw_b/cc_b, whose noise has the variance 1/cc_b, and the
+offset of the block adds τ_b². The parts are weighted by
+ω_b = 1/(1/cc_b + τ_b²), scaled to sum to 1. A segment S is compared with
+the baseline B by the contrast L = level(S) − level(B). Its variance is the
+noise of both levels plus v, the variance of d′o: o are the offsets of the
+blocks and d the differences between the weights of the blocks in S and in
+B.
+
+- v is measured on the PoN members, the tested sample left out. Applied to
+  their GLS means over whole blocks, whose noise is small, the weights d give
+  d′o_i plus a known noise N_i; v is the maximum likelihood estimate under
+  L_i ~ N(0, N_i + v). The offset model would give v = Σ d_b² τ_b². Its τ_b²,
+  however, are variances of log2 ratios, and the ratios of a sample share its
+  size factor, so that the offsets of its blocks are correlated (a large gene
+  moves the median). Measured on the members, v keeps these correlations.
+- A member with a CNV in S or B would inflate v. Members beyond the 99.9 %
+  quantile of their distribution are left out, in one pass, under a starting
+  value of v: the larger of a robust estimate (the median of L_i², divided by
+  0.455, the median of χ²₁, minus the median noise) and the model's
+  Σ d_b² τ_b². A first version trimmed again with each new estimate. When the
+  start was low by chance, that dropped legitimate members and biased v
+  down: in `benchmarks/offset_variance_simulation.py`
+  (10 to 40 members), the false calls of one level test reached 1.17 to 2.11
+  times the nominal rate, against 0.90 to 1.02 with one pass from the model's
+  value, and 0.97 to 1.19 from half of it. With offsets small against the
+  noise (v = 0.0005, noise 0.0008), all are conservative (0.43 to 0.46).
+- With fewer than 5 members, before or after the trimming, v is the model's.
+- L is tested with Student's t. Its degrees of freedom combine those of v and
+  those of the noise variance N (Satterthwaite [39]):
+  df = (N + v)² / (N²/df_N + 1/(2I)), I being the Fisher information of v.
+- The variance of each target is estimated on df_t degrees of freedom: those
+  of its PoN members plus those of the prior (section 8; 12 + 5.7 for most
+  targets of the example run). The GLS mean of a part weighs target t by
+  c_t = (S⁻¹1)_t / 1′S⁻¹1, and its noise variance changes by c_t times the
+  relative change of the variance of target t (the weights minimise it:
+  envelope theorem). Hence df_N = 1/Σ c_t²/df_t: df_t for one target, more
+  for a long part, and the parts of the blocks add up as in Satterthwaite's
+  formula. Under the chain, S⁻¹1 has two terms per target, and these sums
+  come from cumulative sums.
+- A whole gene, whose variance is mostly offset, gets about as many degrees
+  of freedom as there are members (median 12 in the example run, with 13
+  members); a single target, a little fewer than its own (12 and 19 for the
+  two segments of one target of the example run); a long segment within a
+  gene, thousands. Strongly correlated neighbours of unequal noise can give a
+  short segment negative GLS weights, and fewer degrees of freedom than any
+  of its targets (4.5 for three targets of BRCA2 in X22D01254).
+
+### Single targets
+
+The segmentation misses most changes of one target: one amplicon needs a
+deviation above √(2β) ≈ 5 times its standard deviation given its neighbours
+(section 9). Single targets are therefore tested apart, within each run of
+targets of one block outside significant segments. Under the chain of the
+noise model, x = μ1 + δe_i + noise for target i of the run. The GLS estimate
+of δ with μ free is e_i′Mx / e_i′Me_i, with M = Q − Q11′Q/1′Q1 and Q the
+inverse covariance of the run, and its variance is 1/e_i′Me_i. The offset
+of the block is in μ and cancels. The whitening of the chain has two
+non-zero terms per column, so that all the targets of a run cost O(n). Runs
+of one target are not tested.
+
+The estimate over its standard error is compared with Student's t on the
+degrees of freedom of the target's variance (df_t, above). A target is
+called when min(1, 3np) < α, n being the number of targets tested in the
+sample, and its state is not neutral (flag `single_target`). Bonferroni puts
+the threshold far in the tail, where the uncertainty of an estimated
+variance matters most: for 600 targets and α = 0.05, |z| > 4.19 under the
+normal distribution, |t| > 5.40 with 20 degrees of freedom. A first version
+used the normal distribution: in simulated runs of 12 samples, 8 to 21 % of
+the samples without CNV then had a false single-target call at α = 0.05,
+against at most α/3 = 1.7 % with Student's t (below).
+
+No Isolation Forest is used here. `benchmarks/single_target_forest.py`
+compares both on the same input, standard normal residuals of 387 targets
+(the example run), whose variances are known:
+
+- One forest fitted on the residuals of a whole run (22 samples) cannot be
+  calibrated: its score rises with |z| up to the largest value it was fitted
+  on (3.9), then stays at 0.758 for every |z| from 3.5 to 12. A change at 4
+  standard deviations and one at 12 get the same score.
+- One forest per sample, as ifCNV 0.2 fits, can be calibrated by simulation:
+  its threshold is the 1 − α/3 quantile of the highest score of a sample
+  without CNV. It then finds fewer changes than the z-test at the same error
+  rate, with the settings of ifCNV 0.2 (100 trees of 256 targets) as with
+  500 trees of all the targets. The table gives the fraction of samples in
+  which one target of expected residual −d is called (150 simulated samples
+  per cell for the forests; exact for the z-test). One heterozygous deletion
+  of an amplicon of noise 0.24 between uncorrelated neighbours is a residual
+  of about 4.2 (section 9).
+
+| d | 3.5 | 4 | 4.5 | 5 | 6 |
+|---|---|---|---|---|---|
+| Forest, 100 trees of 256 targets | 0.16 | 0.37 | 0.50 | 0.67 | 0.87 |
+| Forest, 500 trees of all the targets | 0.18 | 0.38 | 0.43 | 0.65 | 0.91 |
+| z-test, \|z\| > 4.09 | 0.28 | 0.46 | 0.66 | 0.82 | 0.97 |
+
+A forest per sample also costs 0.07 to 0.35 s, and its calibration 400 fits
+per run. The isolation score ranks the targets of a sample; the residual of
+the noise model ranks them too, and has the known null distribution that the
+error rate needs.
+
+### States
+
+Germline profile:
+
+- The copy number is P·2^m, m being the level against the baseline and P = 2,
+  or 1 for X and Y in the samples of the low X group (section 7).
+- `cn` is the nearest integer: 0 below 0.5 copies, at most 6 (`max_copies`,
+  which stands for 6 copies or more). `cn_probability` is the probability that
+  the true copy number rounds to `cn`, under a flat prior on the log2 level;
+  `copy_number_low` and `copy_number_high` give the 95 % interval.
+- `intermediate`: below 6 copies, more than 0.25 copies from `cn`, with a 95 %
+  interval that excludes it. A mosaic or subclonal change, a change of part
+  of the segment, or a wrong baseline.
+- The state is `deep_deletion` (cn 0), `loss` (cn < P), `neutral` (cn = P,
+  not intermediate), `gain` (cn < 2P) or `amplification`. An intermediate
+  change with cn = P is a loss or a gain by its sign. Neutral segments are
+  not called.
+
+Somatic profile, with an optional purity per sample (`--purity`: a TSV file
+with the columns `sample` and `purity`, in (0, 1]; samples not listed get 1):
+
+- A fraction p of tumour cells of ratio r, and 1 − p of normal cells, give
+  2^m = pr + (1 − p): the ratio of the tumour cells is r = (2^m − (1 − p))/p,
+  as with CNVkit's `call --purity` [41].
+- The class comes from thresholds on log2(r) (`--thresholds`, CNVkit's
+  defaults −1.1, −0.25, 0.2 and 0.7 [41], which its documentation describes
+  as safe for a tumour purity of at least 30 %): up to the first,
+  `deep_deletion`; up to the second, `loss`; up to the third, `neutral`; up to
+  the fourth, `gain`; above, `amplification`.
+- `copy_number` is P·max(r, 0); `cn` is left empty.
+
+### Merging, genes and annotation
+
+- Adjacent called segments in the same state (germline: the same cn;
+  somatic: the same class) are merged and tested again as one set. Their
+  `p_adjusted` is the largest of their parts.
+- `genes` and `exons` come from the target names (`--region-field`,
+  `--exon-field`): the first and last exon of each gene of the call. With
+  `--annotation`, a BED file whose fourth column names features,
+  `annotation` lists the features that overlap the call (beyond 20, the
+  first and the last).
+- `genes.tsv` gives the level of every gene (the targets of one region) of
+  every sample against its final baseline, called or not.
+
+### Flags and filters
+
+A sample's flags go on all its calls: `noisy` (a noise factor above
+`--max-noise-factor`, 2 by default), `pon_member`, `unstable` and `baseline`.
+A call can add `uncentred`, `intermediate`, `single_target`, `hypervariable`
+(more than half of its targets are hypervariable, section 8) and `recurrent`:
+at least `--recurrent-samples` samples (3) carry a call of the same type
+that overlaps it by at least 50 % of the targets of each, the reciprocal
+overlap used to match CNV calls [42]. A recurrent call can be an artefact
+repeated across samples, such as an allele dropout under a primer [43, 44],
+a common CNV, or a recurrent change. `noisy`, `hypervariable`, `recurrent`,
+`baseline`, `unstable` and `uncentred` are the filters of the VCF files: a
+call without any of them passes.
+
+### VCF files
+
+One file per sample in `vcf/` (`--no-vcf` to skip them), in VCF 4.4
+[45, 46]:
+
+- `<DEL>` or `<DUP>`, with `SVCLAIM=D`: a claim on the depth, not on the
+  breakpoints. POS is the base before the first target (its BED start), END
+  the last base of the last target, and SVLEN = END − POS.
+- `IMPRECISE`, with `CIPOS` and `CIEND` reaching the neighbouring targets:
+  the breakpoints lie somewhere between them and the call.
+- QUAL is −10 log10(p_adjusted), at most 999.
+- INFO: `LOG2`, `SE`, `TARGETS`, `GENES`, `EXONS`, `SOURCE` (segment or
+  target), `CLASS`, `FLAGS`.
+- FORMAT: `CN`, `CICN` (the 95 % interval) and, germline profile, `CNQ`
+  (−10 log10(1 − cn_probability)). No GT, which a copy number does not give.
+- REF is N, or the reference base with `--fasta`, which also gives the
+  lengths of the contigs.
+
+### Simulations
+
+`benchmarks/call_simulation.py` runs the whole pipeline, as `ifcnv call
+--profile germline` does, on the simulated panels of section 9: 599
+amplicons in 15 genes on 10 chromosomes, with correlated noise along genes
+and gene offsets of standard deviation τ = 0, 0.07 or 0.15 (the same in
+every gene, or spread between genes: τ_b = τe^(0.5Z − 0.25)). Half of the
+samples carry one CNV: 1, 2, 3, 5 or 10 targets inside a gene, or a whole
+gene, lost (log2 −1) or gained (+0.58). There are 20 runs per scenario and
+run size (12, 24 and 48 samples).
+
+Samples without CNV with a breakpoint or a call (all scenarios):
+
+| Samples | α | Breakpoint, PoN members | Call, PoN members | Breakpoint, outside the PoN | Call, outside the PoN | Call, all |
+|---|---|---|---|---|---|---|
+| 12 | 0.05 | 0.054 | 0.043 | 0.312 | 0.195 | 0.084 |
+| 12 | 0.01 | 0.026 | 0.014 | 0.156 | 0.078 | 0.031 |
+| 24 | 0.05 | 0.030 | 0.028 | 0.160 | 0.215 | 0.060 |
+| 24 | 0.01 | 0.008 | 0.011 | 0.055 | 0.055 | 0.018 |
+| 48 | 0.05 | 0.026 | 0.022 | 0.096 | 0.196 | 0.045 |
+| 48 | 0.01 | 0.008 | 0.005 | 0.036 | 0.092 | 0.016 |
+
+- The PoN members get a call at the rate α or below (0.014 for 0.01 in runs
+  of 12, within one standard error of it). Their breakpoints exceed α/3, by
+  1.6 to 3.2 times at α = 0.05 and 2.4 to 7.8 times at α = 0.01, more in
+  small runs: the penalty is calibrated on profiles drawn from the fitted
+  model, whose estimates (from the members of the run) they take as exact.
+  The tests of the levels keep the calls of the members below α; their
+  single-target calls stay within their share (0.003 to 0.008).
+- The samples outside the PoN (13 to 27 % of the samples without CNV) get a
+  call 4 to 9 times as often as α, from segments and single targets alike.
+  The PoN is chosen on the same data: the Isolation Forest leaves out the
+  samples whose noise, segment score or autocorrelation stand out (section
+  7), and a gene offset or a target that chance made large raises the
+  segment score. The members, on which the noise model and the offset
+  variances are estimated, are the samples where chance did not; the others
+  are tested against them. On the whole genes of the samples without CNV,
+  the sum of t² over its expectation df/(df − 2) is 0.89 to 1.04 for the
+  members and 1.5 to 2.5 outside the PoN when τ > 0 (without offsets, 0.56
+  to 0.91: an offset variance estimated at 0 or above is then
+  conservative).
+- Over all the samples, the rate is near α in runs of 48 samples at
+  α = 0.05 (0.045), above it in smaller runs and at α = 0.01. Estimating the
+  offset variances on all the samples (robustly), a factor of the offsets of
+  the samples outside the PoN (section 9, off by default), or a calibration
+  of their tests that simulates the selection would address it; none is
+  implemented. Calls outside the PoN carry no flag: these samples are where
+  CNVs are expected, as in ifCNV 0.2, which calls the aberrant samples only.
+
+CNVs found at α = 0.05 (a call of the right type that overlaps the CNV by at
+least 50 % of the targets of each), all scenarios:
+
+| CNV | Loss, runs of 12 and 24 | Loss, runs of 48 | Gain, runs of 12 and 24 | Gain, runs of 48 |
+|---|---|---|---|---|
+| 1 target | 0.49 | 0.84 | 0.22 | 0.32 |
+| 2 targets | 0.68 | 0.84 | 0.10 | 0.28 |
+| 3 targets | 0.81 | 0.91 | 0.29 | 0.38 |
+| 5 targets | 0.91 | 0.96 | 0.38 | 0.56 |
+| 10 targets | 0.98 | 0.98 | 0.67 | 0.83 |
+| Whole gene | 0.96 | 0.97 | 0.68 | 0.74 |
+
+- Losses of one copy are found from one target in runs of 48 samples; gains
+  need more targets. In small runs, the variances of the targets have fewer
+  degrees of freedom, and Student's t raises the thresholds.
+- Gene offsets as large as the change hide it: a whole-gene gain is found in
+  95 to 100 % of the runs at τ ≤ 0.07, and in 27 % (runs of 12 and 24) and
+  38 % (runs of 48) at τ = 0.15 in every gene, where the gain is 3.9
+  standard deviations of an offset.
+- At α = 0.05, 2 to 14 % of the samples with a CNV also get a call
+  elsewhere.
+- A run of 48 samples takes about 2 s: 1.0 s for the normalisation, the PoN
+  and the noise model, 0.5 s for the segmentation and 0.5 s for the calls.
+
+### Example run of ifCNV 0.2
+
+The command takes 3 s from the count matrix to the VCF files. It makes 21
+calls in 12 of the 22 samples; 6 pass the filters.
+
+- The changes that ifCNV 0.2 reports (`examples/output_chromArm`) are
+  called: 4q12 (PDGFRA and KIT, 61 targets) amplified in N22D01242 (log2
+  1.97, 7.9 copies: cn 6, "6 or more") and in P22D01262 (1.49, 5.6 copies),
+  and PTEN lost on both copies in N22D01242 (−2.51, 0.35 copies; the two
+  segments of section 9 merged). N22D01235 also carries the 4q12
+  amplification (1.13, 4.4 copies), with losses of PTEN (−0.77, 1.2 copies)
+  and BRCA2 (−0.83, 1.1 copies). The three 4q12 calls are `recurrent`.
+- N22D01235 and D22D01243T are flagged `baseline`: their baselines rest on 42
+  % and 21 % of their autosomal targets. D22D01243T has a gain of BRCA2
+  (0.77, 3.4 copies) and an intermediate loss of NF1 (−0.32, 1.6 copies).
+- Short changes: BRCA2 exon 2 lost on both copies in D22D01255T (one target,
+  −5.00) and BRCA2 exons 19-20 lost in P22D01258 (3 targets, −0.82). The
+  loss of PTEN exon 1 in P22D01258 (one target, −0.76), called with the
+  normal distribution, is not called with Student's t.
+- PoN members with a call, 3 of 13: D22D01253T (BRCA2, +0.48, 2.8 copies),
+  X22D01254 (BRCA2 exons 2-3, 3 targets, −0.98) and D22D01259T (NF1 exon 15,
+  2 targets, −0.83). E22D01256T, whose PTEN is at +0.54 (t = 2.9, 14 degrees
+  of freedom), is not called.
+- The three noisy samples, of noise factors 3.3 to 6.7, have 8 calls, all
+  `noisy`: P22D01234 1, X22D00876 1 and X22D00867 6, among which four
+  single targets of BRCA2 exon 11, from −6.65 to +6.72.
+
+The true copy numbers of these samples are not known: agreeing with ifCNV
+0.2 is not a validation.
+
+### ifCNV 0.2 options for this stage
+
+ifCNV 0.2 reports the regions of aberrant samples whose localisation score is
+above `-sT` (10), from the targets that a one-dimensional Isolation Forest of
+contamination `-ct` (0.05) flags; `-sv` saves them. Version 2 replaces them
+with `--alpha`, `--profile`, `--purity`, `--thresholds`,
+`--max-noise-factor`, `--recurrent-samples`, `--annotation`,
+`--exon-field` and `--vcf`.
 
 ## References
 
@@ -1157,3 +1519,32 @@ them per region. Version 2 replaces both with this stage. Its options:
 37. Cohen AC. Estimating the mean and variance of normal populations from
     singly truncated and doubly truncated samples. *Ann Math Stat*
     1950;21:557-569. <https://projecteuclid.org/euclid.aoms/1177729751>
+38. Dunn OJ. Multiple comparisons among means. *J Am Stat Assoc*
+    1961;56:52-64.
+39. Satterthwaite FE. An approximate distribution of estimates of variance
+    components. *Biometrics Bulletin* 1946;2:110-114.
+    [doi:10.2307/3002019](https://doi.org/10.2307/3002019)
+40. Jewell S, Fearnhead P, Witten D. Testing for a change in mean after
+    changepoint detection. *J R Stat Soc Series B Stat Methodol*
+    2022;84:1082-1104.
+    [doi:10.1111/rssb.12501](https://doi.org/10.1111/rssb.12501)
+41. CNVkit documentation, `call`.
+    <https://github.com/etal/cnvkit/blob/master/doc/pipeline.rst>
+42. Pinto D, Darvishi K, Shi X *et al.* Comprehensive assessment of
+    array-based platforms and calling algorithms for detection of copy number
+    variants. *Nat Biotechnol* 2011;29:512-520.
+    [doi:10.1038/nbt.1852](https://doi.org/10.1038/nbt.1852)
+43. Coulet F, Pires F, Rouleau E *et al.* A one-step prescreening for point
+    mutations and large rearrangement in BRCA1 and BRCA2 genes using
+    quantitative polymerase chain reaction and high-resolution melting curve
+    analysis. *Genet Test Mol Biomarkers* 2010;14:677-690.
+    [doi:10.1089/gtmb.2009.0183](https://doi.org/10.1089/gtmb.2009.0183)
+44. Tester DJ, Cronk LB, Carr JL *et al.* Allelic dropout in long QT syndrome
+    genetic testing: a possible mechanism underlying false-negative results.
+    *Heart Rhythm* 2006;3:815-821.
+    [doi:10.1016/j.hrthm.2006.03.016](https://doi.org/10.1016/j.hrthm.2006.03.016)
+45. Danecek P, Auton A, Abecasis G *et al.* The variant call format and
+    VCFtools. *Bioinformatics* 2011;27:2156-2158.
+    [doi:10.1093/bioinformatics/btr330](https://doi.org/10.1093/bioinformatics/btr330)
+46. The Variant Call Format specification, version 4.4.
+    <https://samtools.github.io/hts-specs/VCFv4.4.pdf>

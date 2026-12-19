@@ -81,6 +81,18 @@ def region_of(name: str, config: TargetConfig) -> str:
         return name
 
 
+def exon_of(name: str, config: TargetConfig) -> str | None:
+    """Exon of a target name: field ``exon_field`` of the name, or None when
+    the field is not set or the name has too few fields."""
+    if config.exon_field is None:
+        return None
+    fields = name.split(config.region_sep)
+    try:
+        return fields[config.exon_field]
+    except IndexError:
+        return None
+
+
 def _missing_name(name: object) -> bool:
     if name is None:
         return True

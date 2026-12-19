@@ -1163,6 +1163,12 @@ class SegmentResult:
         typical_sd: Standard deviations of the noise within blocks of a
             typical sample, with which the penalty was calibrated.
         penalty: Penalty of a breakpoint (on the scale of -2 log likelihood).
+        sigma: Standard deviation of the noise within blocks of each target
+            and sample (targets in rows), noise factor included.
+        sample_tau2: Offset variance of each target's block in each sample
+            (targets in rows).
+        bounds: Positions, in the target table, of the first and last targets
+            of each segment (one row per row of ``segments``).
     """
 
     segments: pd.DataFrame
@@ -1176,6 +1182,9 @@ class SegmentResult:
     selection: float
     typical_sd: np.ndarray
     penalty: float
+    sigma: np.ndarray
+    sample_tau2: np.ndarray
+    bounds: np.ndarray
 
 
 def segment_run(
@@ -1270,6 +1279,7 @@ def segment_run(
 
     samples = ratio.columns
     rows = []
+    bounds = []
     breakpoints = np.zeros(len(samples), dtype=int)
     residual_pairs: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in samples]
     for chain_rows in chains:
@@ -1297,6 +1307,7 @@ def segment_run(
                     last_target=names[offset + last],
                 )
                 rows.append(record)
+                bounds.append((offset + first, offset + last))
                 if len(residuals) > 1:
                     residual_pairs[column].append((residuals[:-1], residuals[1:]))
 
@@ -1329,6 +1340,9 @@ def segment_run(
         selection=offsets.selection,
         typical_sd=typical,
         penalty=penalty,
+        sigma=sigma,
+        sample_tau2=np.broadcast_to(tau2, values.shape).copy(),
+        bounds=np.array(bounds, dtype=np.intp).reshape(-1, 2),
     )
 
 

@@ -17,6 +17,14 @@ from ifcnv.errors import InputError
 
 AssignMode = Literal["overlap", "best"]
 SampleNameSource = Literal["file", "rg"]
+Profile = Literal["germline", "somatic"]
+
+#: The error rate of a sample is split between the breakpoints, the levels of
+#: segments and single targets (``ifcnv.call``).
+ALPHA_PARTS = 3
+
+#: Fewest simulated profiles above the breakpoint penalty.
+MIN_EXCEEDANCES = 5
 
 
 @dataclass(frozen=True)
@@ -26,11 +34,13 @@ class TargetConfig:
     The region of a target is field ``region_field`` of its name split on
     ``region_sep``: with the defaults, ``BRCA2_E2_amp1`` belongs to ``BRCA2``.
     A name with too few fields is its own region. Regions are compared exactly,
-    never as prefixes.
+    never as prefixes. When ``exon_field`` is set, that field of the name is
+    the target's exon, which calls report (``E2`` above, with field 1).
     """
 
     region_sep: str = "_"
     region_field: int = 0
+    exon_field: int | None = None
 
     def __post_init__(self) -> None:
         if not self.region_sep:
@@ -274,10 +284,10 @@ class SegmentConfig:
     def __post_init__(self) -> None:
         if not 0 < self.alpha < 1:
             raise InputError(f"alpha must be in (0, 1), got {self.alpha}")
-        if self.simulations * self.alpha < 5:
+        if self.simulations * self.alpha < MIN_EXCEEDANCES:
             raise InputError(
                 f"{self.simulations} simulations are too few for alpha = {self.alpha}: "
-                f"use at least {math.ceil(5 / self.alpha)}"
+                f"use at least {_simulations_needed(self.alpha)}"
             )
         gaps = self.correlation_gaps
         if not gaps or any(b <= a for a, b in zip(gaps[:-1], gaps[1:], strict=True)):
@@ -302,3 +312,105 @@ class SegmentConfig:
             raise InputError(f"min_offset_blocks must be >= 1, got {self.min_offset_blocks}")
         if self.min_selection_pairs < 1:
             raise InputError(f"min_selection_pairs must be >= 1, got {self.min_selection_pairs}")
+
+
+@dataclass(frozen=True)
+class CallConfig:
+    """How segments and single targets become copy-number calls.
+
+    Attributes:
+        profile: ``"germline"`` gives each call an integer copy number;
+            ``"somatic"`` gives it a class from log2 thresholds, after an
+            optional correction for the purity of the sample.
+        alpha: Probability that a sample without CNV, whose noise follows the
+            model, gets at least one call. It is split in three equal parts
+            (Bonferroni): the breakpoints of the segmentation, the levels of
+            segments and single targets.
+        thresholds: Somatic profile: upper bounds of the log2 ratio (after the
+            purity correction) of a deep deletion, a loss, a neutral level and a
+            gain; above the last one, an amplification. CNVkit's defaults.
+        max_copies: Germline profile: the highest copy number told apart;
+            higher ones are reported as this value.
+        intermediate_copies: Germline profile: a call whose copy number is
+            further than this from the nearest integer, with a confidence
+            interval that excludes that integer, is flagged ``intermediate``
+            (mosaicism, or a wrong baseline).
+        min_neutral_share: A sample whose baseline (its neutral autosomal
+            targets) covers less than this share of its autosomal targets is
+            flagged ``baseline``.
+        max_noise_factor: Calls of samples whose noise factor is higher are
+            flagged ``noisy``.
+        recurrent_samples: A call overlapped by calls of the same type in at
+            least this many samples, its own included, is flagged ``recurrent``.
+        max_iterations: Most passes of the recentring of a sample.
+        min_contrast_members: Fewest PoN members with which the variance of
+            the gene offsets of a contrast is measured; with fewer, the offset
+            model of the segmentation gives it.
+    """
+
+    profile: Profile = "germline"
+    alpha: float = 0.05
+    thresholds: tuple[float, float, float, float] = (-1.1, -0.25, 0.2, 0.7)
+    max_copies: int = 6
+    intermediate_copies: float = 0.25
+    min_neutral_share: float = 0.5
+    max_noise_factor: float = 2.0
+    recurrent_samples: int = 3
+    max_iterations: int = 10
+    min_contrast_members: int = 5
+
+    def __post_init__(self) -> None:
+        if self.profile not in ("germline", "somatic"):
+            raise InputError(f"profile must be 'germline' or 'somatic', got {self.profile!r}")
+        if not 0 < self.alpha < 1:
+            raise InputError(f"alpha must be in (0, 1), got {self.alpha}")
+        thresholds = tuple(self.thresholds)
+        if len(thresholds) != 4 or any(
+            b <= a for a, b in zip(thresholds[:-1], thresholds[1:], strict=True)
+        ):
+            raise InputError(f"thresholds must be 4 increasing values, got {thresholds}")
+        if not thresholds[1] < 0 < thresholds[2]:
+            raise InputError(
+                f"the neutral class must contain 0: thresholds[1] < 0 < thresholds[2], "
+                f"got {thresholds}"
+            )
+        if self.max_copies < 3:
+            raise InputError(f"max_copies must be >= 3, got {self.max_copies}")
+        if not 0 < self.intermediate_copies < 0.5:
+            raise InputError(
+                f"intermediate_copies must be in (0, 0.5), got {self.intermediate_copies}"
+            )
+        if not 0 <= self.min_neutral_share <= 1:
+            raise InputError(f"min_neutral_share must be in [0, 1], got {self.min_neutral_share}")
+        if self.max_noise_factor <= 0:
+            raise InputError(f"max_noise_factor must be > 0, got {self.max_noise_factor}")
+        if self.recurrent_samples < 2:
+            raise InputError(f"recurrent_samples must be >= 2, got {self.recurrent_samples}")
+        if self.max_iterations < 1:
+            raise InputError(f"max_iterations must be >= 1, got {self.max_iterations}")
+        if self.min_contrast_members < 3:
+            raise InputError(f"min_contrast_members must be >= 3, got {self.min_contrast_members}")
+
+    def segment_config(self, simulations: int | None = None, seed: int = 0) -> SegmentConfig:
+        """Settings of the segmentation of a call: the breakpoints get
+        alpha / ALPHA_PARTS, with enough simulated profiles to set that
+        quantile (by default the default number, or more for a small alpha)."""
+        level = self.alpha / ALPHA_PARTS
+        needed = _simulations_needed(level)
+        if simulations is None:
+            simulations = max(SegmentConfig().simulations, needed)
+        elif simulations < needed:
+            raise InputError(
+                f"{simulations} simulations are too few for alpha = {self.alpha} "
+                f"(alpha / {ALPHA_PARTS} for the breakpoints): use at least {needed}"
+            )
+        return SegmentConfig(alpha=level, simulations=simulations, seed=seed)
+
+
+def _simulations_needed(alpha: float) -> int:
+    """Fewest simulated profiles with which the 1 - alpha quantile of their
+    critical penalties has MIN_EXCEEDANCES profiles above it."""
+    needed = math.ceil(MIN_EXCEEDANCES / alpha)
+    while needed * alpha < MIN_EXCEEDANCES:  # rounding
+        needed += 1
+    return needed

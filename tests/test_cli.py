@@ -10,6 +10,7 @@ import pytest
 from bamfactory import write_fasta
 
 from ifcnv import __version__
+from ifcnv.call import CALL_COLUMNS, GENE_COLUMNS, SAMPLE_COLUMNS, TEST_COLUMNS
 from ifcnv.cli import main
 from ifcnv.counts import RunCounts, write_counts
 from ifcnv.segment import BLOCK_COLUMNS, SEGMENT_COLUMNS
@@ -64,7 +65,7 @@ def test_input_errors_are_reported_without_traceback(tmp_path, toy_bam, capsys):
     assert "Traceback" not in error
 
 
-def test_call_command(tmp_path, toy_bed):
+def toy_matrix(tmp_path, toy_bed):
     rng = np.random.default_rng(0)
     targets = read_bed(toy_bed)
     counts = pd.DataFrame(
@@ -72,10 +73,15 @@ def test_call_command(tmp_path, toy_bed):
     )
     matrix = tmp_path / "counts.tsv"
     write_counts(RunCounts(targets, counts), matrix)
+    return matrix
+
+
+def test_call_command(tmp_path, toy_bed):
+    matrix = toy_matrix(tmp_path, toy_bed)
     fasta = write_fasta(tmp_path / "ref.fa")
     output = tmp_path / "out"
     arguments = ["call", "-c", str(matrix), "-o", str(output), "--fasta", str(fasta), "-q"]
-    status = main([*arguments, "--exclude-samples", "^NTC"])
+    status = main([*arguments, "--profile", "germline", "--exclude-samples", "^NTC"])
     assert status == 0
 
     samples = pd.read_csv(output / "qc_samples.tsv", sep="\t", index_col="sample")
@@ -116,7 +122,7 @@ def test_call_command(tmp_path, toy_bed):
     assert z.columns.tolist() == depth.columns.tolist()
     assert np.isfinite(z[["S0", "S1", "S2", "S3", "S4"]].to_numpy()).all()
     segments = pd.read_csv(output / "segments.tsv", sep="\t")
-    assert segments.columns.tolist() == list(SEGMENT_COLUMNS)
+    assert segments.columns.tolist() == [*SEGMENT_COLUMNS, *TEST_COLUMNS]
     assert segments.groupby("sample")["targets"].sum().to_dict() == dict.fromkeys(pon.index, 5)
     assert set(segments["chrom"]) == {"chr1", "chr2"}
     pairs = pd.read_csv(output / "correlation.tsv", sep="\t")
@@ -124,7 +130,7 @@ def test_call_command(tmp_path, toy_bed):
     assert pairs["rho"].between(0, 1).all()
     assert pon["breakpoints"].ge(0).all()
     assert "residual_autocorrelation" in pon.columns
-    assert record["parameters"]["segment"]["alpha"] == 0.05
+    assert record["parameters"]["segment"]["alpha"] == pytest.approx(0.05 / 3)
     assert record["results"]["breakpoint_penalty"] >= 0
     assert record["results"]["neighbour_correlation"][0]["distance"] == "all"
     offsets = pd.read_csv(output / "offsets.tsv", sep="\t")
@@ -133,3 +139,58 @@ def test_call_command(tmp_path, toy_bed):
     assert offsets["targets"].sum() == 5
     assert record["results"]["offset_factor_outside_pon"] >= 1
     assert 0 <= record["results"]["pon_members_with_breakpoints"] <= pon["in_pon"].sum()
+    calls = pd.read_csv(output / "calls.tsv", sep="\t")
+    assert calls.columns.tolist() == list(CALL_COLUMNS)
+    assert record["results"]["calls"] == len(calls)
+    called = pd.read_csv(output / "samples.tsv", sep="\t", index_col="sample")
+    assert called.columns.tolist() == list(SAMPLE_COLUMNS)
+    assert called.index.tolist() == pon.index.tolist()
+    assert called["purity"].isna().all()
+    genes = pd.read_csv(output / "genes.tsv", sep="\t")
+    assert genes.columns.tolist() == list(GENE_COLUMNS)
+    vcfs = sorted(path.name for path in (output / "vcf").iterdir())
+    assert vcfs == [f"S{i}.vcf" for i in range(5)]
+    text = (output / "vcf" / "S0.vcf").read_text()
+    assert text.startswith("##fileformat=VCFv4.4\n")
+    assert f"##reference=file://{fasta.resolve()}" in text
+    assert "##contig=<ID=chr1,length=" in text
+    assert record["parameters"]["call"]["profile"] == "germline"
+    assert record["parameters"]["call"]["alpha"] == 0.05
+
+
+def test_call_somatic_profile(tmp_path, toy_bed):
+    matrix = toy_matrix(tmp_path, toy_bed)
+    purity = tmp_path / "purity.tsv"
+    purity.write_text("sample\tpurity\nS0\t0.5\n")
+    output = tmp_path / "out"
+    arguments = ["call", "-c", str(matrix), "-o", str(output), "-q", "--profile", "somatic"]
+    options = ["--purity", str(purity), "--no-vcf", "--exclude-samples", "^NTC", "--alpha", "0.01"]
+    status = main([*arguments, *options])
+    assert status == 0
+    called = pd.read_csv(output / "samples.tsv", sep="\t", index_col="sample")
+    assert called.loc["S0", "purity"] == 0.5
+    assert np.isnan(called.loc["S1", "purity"])
+    assert not (output / "vcf").exists()
+    record = json.loads((output / "provenance_call.json").read_text())
+    assert record["parameters"]["call"]["profile"] == "somatic"
+    assert record["parameters"]["segment"]["simulations"] == 1500
+    assert record["inputs"]["purity"]["sha256"]
+
+
+def test_call_options_are_checked(tmp_path, toy_bed, capsys):
+    matrix = toy_matrix(tmp_path, toy_bed)
+    arguments = ["call", "-c", str(matrix), "-o", str(tmp_path / "out"), "-q"]
+    with pytest.raises(SystemExit):
+        main(arguments)  # --profile is required
+    assert "--profile" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*arguments, "--profile", "somatic", "--thresholds=-1,0,1"])
+    assert "expected 4 numbers" in capsys.readouterr().err
+    purity = tmp_path / "purity.tsv"
+    purity.write_text("sample\tpurity\nS0\t0.5\n")
+    status = main([*arguments, "--profile", "germline", "--purity", str(purity)])
+    assert status == 1
+    assert "somatic profile only" in capsys.readouterr().err
+    status = main([*arguments, "--profile", "germline", "--alpha", "0.01", "--simulations", "900"])
+    assert status == 1
+    assert "use at least 1500" in capsys.readouterr().err

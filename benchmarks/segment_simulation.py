@@ -145,7 +145,9 @@ def simulate(
     tau: float,
     seed: int,
     spread: float = 0.0,
+    place=place_cnvs,
 ) -> tuple[RunCounts, list[tuple[int, int, int, float]]]:
+    """Counts of a run and its CNVs, placed by ``place(gene, n, rng)``."""
     rng = np.random.default_rng(seed)
     n_targets = len(targets)
     efficiency = rng.lognormal(np.log(400), 0.8, n_targets)
@@ -157,7 +159,7 @@ def simulate(
     taus = gene_taus(gene.max() + 1, tau, spread, seed)
     offsets = taus[:, None] * rng.standard_normal((gene.max() + 1, n))
     log2 = unit * extra_sd[:, None] + offsets[gene]
-    cnvs = place_cnvs(gene, n, rng)
+    cnvs = place(gene, n, rng)
     for sample, first, last, change in cnvs:
         log2[first : last + 1, sample] += change
     mean = efficiency[:, None] * depth[None, :] * np.exp2(log2)
