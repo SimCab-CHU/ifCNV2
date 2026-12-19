@@ -1175,11 +1175,12 @@ B.
   come from cumulative sums.
 - A whole gene, whose variance is mostly offset, gets about as many degrees
   of freedom as there are members (median 12 in the example run, with 13
-  members); a single target, a little fewer than its own (12 and 19 for the
-  two segments of one target of the example run); a long segment within a
-  gene, thousands. Strongly correlated neighbours of unequal noise can give a
-  short segment negative GLS weights, and fewer degrees of freedom than any
-  of its targets (4.5 for three targets of BRCA2 in X22D01254).
+  members); a segment of one target, about as many as its target (12 and 19
+  for the two of the example run, whose targets have 17.7); a longer
+  segment, more. Strongly correlated neighbours of unequal noise can give
+  some targets negative GLS weights, and a segment fewer degrees of freedom
+  than any of its targets: 4.5 for three targets of BRCA2 in X22D01254, 22
+  for fifteen targets of NF1 in X22D00876.
 
 ### Single targets
 
