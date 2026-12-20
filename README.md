@@ -203,9 +203,10 @@ In the simulations of `docs/design.md` (sections 10 and 12), at
   0.95. By chance, 0.5 to 1 % of the exons are `suggestive` of each change
   in the runs we looked at (at most 1.6 % in theory).
 
-In a simulated tumour panel (`docs/design.md`, section 13: runs of 24 tumour
-samples, 30 genes with one target per coding exon, purities from 0.20 to
-0.70), with `--profile somatic`:
+In a simulated tumour panel (`docs/design.md`, section 13, and the full
+report `docs/tumour_panel_report.md`: runs of 24 tumour samples, 30 genes
+with one target per coding exon, purities from 0.20 to 0.70), with
+`--profile somatic`:
 
 - EGFR amplified to 10 copies is found in 88 % of the runs (86 of the 87
   outside the noisy samples), MET at 6 copies in 60 %, and CDKN2A deleted on

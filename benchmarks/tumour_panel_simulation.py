@@ -51,11 +51,12 @@ default: contamination "auto" for samples, 0.05 for targets, score threshold 10,
 "fast".
 
 ``--noise-scale`` multiplies the noise of targets and the SD of gene offsets, to see
-what a less noisy panel would give.
+what a less noisy panel would give. ``--no-fasta`` runs ifCNV 2 without ``--fasta``, hence
+without GC correction, to see what the correction does.
 
 Usage:
     python benchmarks/tumour_panel_simulation.py OUTPUT_DIR [--runs 50] [--seed 1]
-        [--workers 4] [--v1 PATH_TO_IFCNV_0.2] [--noise-scale 1]
+        [--workers 4] [--v1 PATH_TO_IFCNV_0.2] [--noise-scale 1] [--no-fasta]
 """
 
 from __future__ import annotations
@@ -178,7 +179,8 @@ def ar1(rng: np.random.Generator, n: int, columns: int, rho: float) -> np.ndarra
 
 def simulate(panel: pd.DataFrame, rng: np.random.Generator, noise_scale: float = 1.0) -> dict:
     """One run: counts, purities and the true changes. ``noise_scale`` multiplies the
-    noise of targets and the SD of gene offsets."""
+    noise of targets and the SD of gene offsets. The hidden parts of the log2 ratios are
+    returned too: the gene offsets and noise (times the noise factor), and the GC bias."""
     n = len(panel)
     names = [f"S{j + 1:02d}" for j in range(SAMPLES)]
     purity = rng.permutation(np.linspace(0.20, 0.70, SAMPLES))
@@ -199,10 +201,12 @@ def simulate(panel: pd.DataFrame, rng: np.random.Generator, noise_scale: float =
         offset = rng.normal(0, tau, SAMPLES)
         signal[rows] = offset + sigma[rows, None] * ar1(rng, len(rows), SAMPLES, RHO)
     signal *= k
+    offsets_and_noise = signal.copy()
     gc = panel["gc"].to_numpy()
     curvature = rng.uniform(*GC_CURVATURE, SAMPLES)
     mode = rng.uniform(*GC_MODE, SAMPLES)
-    signal += -curvature * (gc[:, None] - mode) ** 2
+    gc_bias = -curvature * (gc[:, None] - mode) ** 2
+    signal += gc_bias
 
     normal = np.full((n, SAMPLES), 2.0)
     tumour = np.full((n, SAMPLES), 2.0)
@@ -229,6 +233,8 @@ def simulate(panel: pd.DataFrame, rng: np.random.Generator, noise_scale: float =
         "estimate": pd.Series(estimate, index=names),
         "k": pd.Series(k, index=names),
         "truth": pd.DataFrame(truth),
+        "offsets_and_noise": offsets_and_noise,
+        "gc_bias": gc_bias,
     }
 
 
@@ -311,19 +317,20 @@ def write_inputs(directory: Path, panel: pd.DataFrame, run: dict) -> None:
     run["truth"].to_csv(directory / "truth.tsv", sep="\t", index=False)
 
 
-def run_ifcnv(directory: Path, fasta: Path, condition: str, seed: int):
+def run_ifcnv(directory: Path, fasta: Path | None, condition: str, seed: int):
     out = directory / condition.replace(" ", "_")
     command = [
         sys.executable, "-m", "ifcnv", "call",
         "-c", str(directory / "counts.tsv"),
         "-b", str(directory / "targets.bed"),
         "-o", str(out),
-        "--fasta", str(fasta),
         "--exon-field", "1",
         "--profile", "somatic",
         "--seed", str(seed),
         "--no-vcf", "--no-report", "--no-lod", "-q",
     ]  # fmt: skip
+    if fasta is not None:
+        command += ["--fasta", str(fasta)]
     if condition != "no purity":
         command += ["--purity", str(directory / f"purity_{condition}.tsv")]
     env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
@@ -561,7 +568,9 @@ def cell(values: pd.Series) -> str:
     return "–" if len(values) == 0 else f"{100 * values.mean():.0f} %"
 
 
-def report(results: list[dict], runs: int, seed: int, seconds: float, noise_scale: float) -> str:
+def report(
+    results: list[dict], runs: int, seed: int, seconds: float, noise_scale: float, gc: bool = True
+) -> str:
     changes = pd.concat([r["changes"] for r in results], ignore_index=True)
     false = pd.concat([r["false"] for r in results], ignore_index=True)
     conditions = [c for c in LABELS if c in set(changes["condition"])]
@@ -574,7 +583,7 @@ def report(results: list[dict], runs: int, seed: int, seconds: float, noise_scal
         "# Simulated tumour panel",
         "",
         f"{runs} runs of {SAMPLES} samples on {len(load_panel())} targets (seed {seed}, "
-        f"noise scale {noise_scale:g}), "
+        f"noise scale {noise_scale:g}{'' if gc else ', no GC correction'}), "
         f"{seconds / 60:.1f} min. Each event is in one sample of each run: percentages are "
         "over runs.",
         "",
@@ -727,10 +736,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--noise-scale", type=float, default=1.0, help="factor on the noise of targets and genes"
     )
+    parser.add_argument(
+        "--no-fasta", action="store_true", help="run ifCNV 2 without --fasta (no GC correction)"
+    )
     args = parser.parse_args(argv)
     args.output.mkdir(parents=True, exist_ok=True)
-    fasta = args.output / "panel_gc.fa.gz"
-    if not Path(f"{fasta}.fai").exists():
+    fasta = None if args.no_fasta else args.output / "panel_gc.fa.gz"
+    if fasta is not None and not Path(f"{fasta}.fai").exists():
         write_fasta(load_panel(), fasta)
     tasks = [
         (r, args.seed, args.output, fasta, args.v1, args.noise_scale) for r in range(args.runs)
@@ -744,7 +756,14 @@ def main(argv: list[str] | None = None) -> None:
     pd.concat([r["false"] for r in results]).to_csv(
         args.output / "false_calls.tsv", sep="\t", index=False
     )
-    text = report(results, args.runs, args.seed, time.perf_counter() - began, args.noise_scale)
+    text = report(
+        results,
+        args.runs,
+        args.seed,
+        time.perf_counter() - began,
+        args.noise_scale,
+        gc=fasta is not None,
+    )
     (args.output / "tumour_panel.md").write_text(text)
     print(text)
 

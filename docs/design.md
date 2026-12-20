@@ -219,7 +219,10 @@ trend is removed (`--no-gc-correction` turns this off).
   each target, which all samples share, no longer adds variance to the fit.
 - A rolling median resists CNVs that cover less than half of a window. A CNV
   made of many targets of similar GC content could still bend the curve: the
-  largest correction is logged, and the correction can be turned off.
+  largest correction is logged, and the correction can be turned off. In the
+  simulated tumour panel (section 13), the amplification of ERBB2, 27 GC-rich
+  targets that make up 27 % of the window around each of them, lost 12 % of
+  its shift to the correction.
 
 ### ifCNV 0.2 options for this stage
 
@@ -1776,7 +1779,11 @@ simulated panel of 30 cancer genes with one target per coding exon. Each run
 has 24 tumour samples with known copy-number changes. `ifcnv call --profile
 somatic` is run on each run three times: without purity, with a purity
 estimated as a pathologist would, and with the exact purity (a ceiling, not
-a use case). ifCNV 0.2 [1] is run on the same counts.
+a use case). ifCNV 0.2 [1] is run on the same counts. The full report, with
+every table, the supplementary analyses
+(`benchmarks/tumour_panel_analysis.py`) and how to reproduce them, is
+`docs/tumour_panel_report.md`; the outputs of the scripts are in
+`benchmarks/results/tumour_panel/`.
 
 ### Panel
 
@@ -2048,7 +2055,7 @@ bound.
 (0.059 per sample), for α = 0.05; with ifCNV 0.2, 2 % (0.019).
 
 - 33 of the 141 false calls of the calibrated noise come from single
-  targets, 108 from segments, up to 59 targets long (median 3). The 25
+  targets, 108 from segments of 1 to 59 targets (median 5). The 25
   false segments of 15 targets or more cover one or more whole genes, often
   all the targets of a chromosome of the panel (2, 3, 8, 10, 17 or 19), at
   levels of 0.27 to 0.81 in absolute value. Drawing again the hidden parts
@@ -2059,6 +2066,11 @@ bound.
   gene varies more than that of independent targets would; 6 of the 25 are
   in samples simulated with a noise factor above 2 whose estimated factor
   stayed below 2.
+- All the false calls of the 300 noisy samples (12) fall in the 33 whose
+  estimated noise factor stayed at 2 or less, so that they are not flagged
+  `noisy`: 0.36 per sample, against 0.061 in the samples without raised
+  noise. Their tests take a noise too low by the ratio of the true factor
+  to its estimate (up to 1.26).
 - The PoN members, tested against estimates that leave them out (sections
   8 and 9), get 0.065 false calls each, the other samples 0.045.
 - Corrected for purity, a chance deviation is divided by the purity: with
@@ -2082,11 +2094,11 @@ diluted in a longer segment and missed.
   had a *t* of −3.3 to −6.2 (below −4.4 in 5), but the segmentation kept
   the targets of chromosome 9 in one segment (or two, CDKN2B apart), of
   level −0.13 to −0.40, not significant.
-- At the calibrated noise, the segment of MET covers the whole of
-  chromosome 7 (BRAF, EGFR and MET) in 40 runs of 100, and goes beyond MET
-  in 47 (in 88 % of the runs below a purity of 0.37). MET is then found in
-  17 % of these runs, against 98 % when it has a segment of its own. At
-  half noise, its segment goes beyond MET in 4 runs.
+- At the calibrated noise, the segment that covers the most targets of MET
+  goes beyond MET in 47 runs of 100 (in 88 % of the runs below a purity of
+  0.37), and reaches BRAF and EGFR in 40. MET is then found in 17 % of these
+  runs, against 98 % of the 53 others. At half noise, its segment goes
+  beyond MET in 4 runs.
 - The two exons of BRCA2 get a segment of their own in 46 % of the runs
   (86 % at half noise).
 - EGFRvIII: the segmentation cuts EGFR after exon 7 in 61 % of the runs
@@ -2096,8 +2108,9 @@ diluted in a longer segment and missed.
   is valid as it stands, unlike that of a segment chosen by the
   segmentation [40]. A diagnostic, not implemented: with a fourth family of
   tests, the levels of the genes in `genes.tsv` with Bonferroni over the
-  30 genes at α/4, the samples without raised noise would get 0.007 false
-  gene calls each (0.007 at half noise), and CDKN2A would be found in 55 %
+  30 genes at α/4, the samples whose estimated noise factor is 2 or less
+  would get 0.008 false gene calls each (16 in 2,133 samples; 0.008 at half
+  noise), and CDKN2A would be found in 55 %
   of the runs instead of 34 %, MET in 78 % instead of 60 %, ERBB2 in 56 %
   instead of 38 % (87 %, 88 % and 79 % at half noise, from 77 %, 88 % and
   77 %). This counts the calls of the three other families at α/3, not at
@@ -2120,14 +2133,22 @@ and their calls would be flagged `recurrent`.
 without (a rerun of the same runs without `--fasta`, exact purity); MET in
 60 % against 54 %; ERBB2 in 38 % against 46 %; PTEN in 4 % against 7 %.
 False calls: 0.059 against 0.056 per sample. The GC correction does not
-explain the low detection of CDKN2A, whose exons are rich in GC.
+explain the low detection of CDKN2A, whose exons are rich in GC. It removes
+0.089 in log2 (12 % of the expected shift) from the targets of ERBB2 in the
+sample that carries its amplification, and nothing on average in the other
+samples: the 27 GC-rich targets of ERBB2 make up 27 % (median) of the
+rolling window of the GC trend around each of them (section 6), and move its
+median. The other changes lose 1 to 3 % of their shift.
 
 **ifCNV 0.2.** ifCNV 2 finds more changes than ifCNV 0.2 for every event
 but the somatic gain of one exon of LDLR, which neither finds: two to three
 times as many homozygous deletions and subclonal ERBB2 amplifications at
 the calibrated noise, and germline changes of one or two exons that ifCNV
 0.2 does not report. The exception is MET below a purity of 0.37 (25 %
-against 31 %), where its segment merges with the rest of chromosome 7.
+against 31 %), where its segment merges with the rest of chromosome 7. At
+half noise, ifCNV 0.2 also finds more EGFR amplifications above a purity of
+0.54 (34 of 35, and 26 of 28 with EGFRvIII, against 31 and 24): the misses
+of ifCNV 2 were flagged `noisy` (7) or `recurrent` (1).
 ifCNV 0.2 makes a third as many false calls at the calibrated noise (0.019
 per sample) and a seventh at half noise (0.007), with no control of their
 rate. It reports genes with a ratio, without bounds within the gene, copy

@@ -1185,7 +1185,7 @@ level test before the noise of the targets is even added.
 
 ## 12. Simulation studies
 
-All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10, D§12 and D§13.
+All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10, D§12 and D§13. The tumour panel has its own report, `docs/tumour_panel_report.md`, with the outputs of its scripts in `benchmarks/results/tumour_panel/`.
 
 | Script | Design | Main results |
 |---|---|---|
@@ -1444,6 +1444,10 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
   both copies at a purity above 0.54 was missed in 6 runs of 31, with gene
   levels at *t* = −3.3 to −6.2 (D§13).
 - **GC.** The GC content of the target is a proxy for that of the fragment.
+  The rolling median of the GC trend follows a large change that makes up a
+  good part of a range of GC: in the simulated tumour panel, the correction
+  removed 12 % of the shift of an amplification of ERBB2 (27 GC-rich
+  targets) (D§13).
 - **Mappability.** No mappability filter beyond MAPQ; targets in duplicated
   regions lose reads and are caught by the count filter.
 - **Limits of detection.** They take the estimates of the model as exact.
@@ -1477,17 +1481,27 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
    degrees of freedom (D§10).
 6. Check the DOI of Jackson *et al.* (2005): the one recorded here could not
    be verified from this environment.
-7. A fourth family of tests, on the levels of the genes, which are fixed
-   before the data are seen (Jewell *et al.* 2022): in the simulated tumour
-   panel, with Bonferroni over 30 genes at α/4, it would find CDKN2A in
-   55 % of the runs instead of 34 %, MET in 78 % instead of 60 % and ERBB2
-   in 56 % instead of 38 %, for 0.007 false gene calls per sample (D§13).
+7. Segmentation within genes (decided): the levels of the genes, which are
+   fixed before the data are seen (Jewell *et al.* 2022), are tested,
+   breakpoints are searched within genes, single targets keep their tests,
+   and arms of chromosomes are a fourth unit. As a diagnostic in the
+   simulated tumour panel, gene tests with Bonferroni over 30 genes at α/4
+   would find CDKN2A in 55 % of the runs instead of 34 %, MET in 78 %
+   instead of 60 % and ERBB2 in 56 % instead of 38 %, for 0.008 false gene
+   calls per sample (D§13).
 8. Somatic profile: flag the deletions whose level is below log2(1 − *p*),
    which the tumour cells alone cannot give (a germline deletion, or a
    purity under-estimated); decide whether `recurrent` stays a filter.
-9. Check the transcripts of the simulated tumour panel against a MANE
-   release (Morales *et al.* 2022).
-10. Remove from the Methods what goes to Supplementary material (most of
+9. Flag, or test with more caution, the samples whose noise factor is
+   estimated close to the `noisy` threshold: in the simulated tumour panel,
+   the noisy samples left unflagged get 0.36 false calls each, against
+   0.061 for the others; fit the GC trend without the targets of outlying
+   genes (D§13).
+10. Compare with CNVkit (Talevich *et al.* 2016) on the simulated tumour
+    panel, with a reference pooled from the tumours of each run.
+11. Check the transcripts of the simulated tumour panel against a MANE
+    release (Morales *et al.* 2022).
+12. Remove from the Methods what goes to Supplementary material (most of
     sections 11 and 12).
 
 ## 18. References
