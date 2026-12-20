@@ -17,6 +17,7 @@ from ifcnv.segment import (
     BLOCK_COLUMNS,
     Chain,
     VariancePrior,
+    block_slices,
     calibrate_penalty,
     chain_statistics,
     critical_penalties,
@@ -203,22 +204,20 @@ def test_critical_penalty_matches_optimal_partition(tau):
 
 @pytest.mark.parametrize("tau", [0.0, 0.1])
 def test_calibrated_penalty_controls_false_breakpoints(tau):
-    chrom = np.repeat(["chr1", "chr2", "chr3"], [60, 30, 90])
-    blocks = np.repeat(np.arange(6), [20, 40, 30, 30, 30, 30])
+    """Breakpoints are searched within blocks; the offsets of blocks, which
+    segments absorb, do not change the rate."""
+    sizes = [20, 40, 1, 30, 30, 2, 30, 30]
+    blocks = np.repeat(np.arange(len(sizes)), sizes)
     rng = np.random.default_rng(4)
-    sigma = rng.uniform(0.15, 0.3, len(chrom))
-    rho = np.where(chrom[1:] == chrom[:-1], 0.6, 0.0)
-    chains = [slice(0, 60), slice(60, 90), slice(90, 180)]
-    penalty = calibrate_penalty(
-        sigma, rho, chains, alpha=0.1, simulations=2000, seed=5, blocks=blocks, tau2=tau**2
-    )
+    sigma = rng.uniform(0.15, 0.3, len(blocks))
+    rho = np.where(blocks[1:] == blocks[:-1], 0.6, 0.0)
+    penalty = calibrate_penalty(sigma, rho, blocks, alpha=0.1, simulations=2000, seed=5)
     fresh = np.random.default_rng(6)
     any_breakpoint = np.zeros(800, dtype=bool)
-    for rows in chains:
+    for rows in block_slices(blocks):
         r = rho[rows.start : rows.stop - 1]
-        b = blocks[rows]
-        profiles = null_profiles(sigma[rows], r, 800, fresh, b, tau)
-        chain = Chain(profiles, sigma[rows], r, b, tau**2)
+        profiles = null_profiles(sigma[rows], r, 800, fresh, tau=tau)
+        chain = Chain(profiles, sigma[rows], r, tau2=tau**2)
         any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, penalty)])
     assert 0.06 < any_breakpoint.mean() < 0.14
 
@@ -235,17 +234,22 @@ def test_null_profiles_offsets_per_block():
 
 
 def test_penalty_depends_on_targets_alpha_and_correlation_not_scale():
-    def penalty(n, alpha, rho=0.0, sd=0.2):
+    def penalty(n, alpha, rho=0.0, sd=0.2, genes=1):
+        blocks = np.repeat(np.arange(genes), n // genes)
         return calibrate_penalty(
             np.full(n, sd),
-            np.full(n - 1, rho),
-            [slice(0, n)],
+            np.where(blocks[1:] == blocks[:-1], rho, 0.0),
+            blocks,
             alpha=alpha,
             simulations=2000,
             seed=1,
         )
 
     assert 0 < penalty(10, 0.05) < penalty(200, 0.05) < penalty(200, 0.01)
+    # More genes of the same size: more places for a false breakpoint. A
+    # target at either end of a gene is cut out by one breakpoint, the end of
+    # the gene being free: 20 genes of 10 targets need more than one of 200.
+    assert penalty(10, 0.05) < penalty(200, 0.05) < penalty(200, 0.05, genes=20)
     assert penalty(100, 0.05, rho=0.6) != pytest.approx(penalty(100, 0.05), rel=0.03)
     # A sample's factor scales all its standard deviations: same penalty.
     assert penalty(100, 0.05, rho=0.6, sd=0.5) == pytest.approx(penalty(100, 0.05, rho=0.6))
@@ -394,12 +398,52 @@ def test_fit_correlation_with_few_members_uses_class_values():
 
 
 def test_target_blocks():
+    # Without gene names: runs of targets less than the gap apart.
     targets = make_targets(
         ["chr1"] * 4 + ["chr2"] * 2,
         [0, 1_000, 200_000, 201_000, 0, 50_000],
         [100, 1_100, 200_100, 201_100, 100, 50_100],
     )
     np.testing.assert_array_equal(target_blocks(targets, 100_000), [0, 0, 1, 1, 2, 2])
+    np.testing.assert_array_equal(
+        block_slices(np.array([0, 0, 1, 2, 2])), [slice(0, 2), slice(2, 3), slice(3, 5)]
+    )
+
+
+def test_target_blocks_are_genes():
+    """Genes are blocks however close or far apart their targets are; targets
+    without a gene are grouped by distance, and never with a gene."""
+    targets = make_targets(
+        ["chr9"] * 8 + ["chr10"] * 2,
+        [0, 30_000, 40_000, 500_000, 510_000, 520_000, 600_000, 700_000, 0, 10],
+        [100, 30_100, 40_100, 500_100, 510_100, 520_100, 600_100, 700_100, 5, 15],
+        [
+            "MTAP_E1",
+            "CDKN2A_E1",
+            "CDKN2A_E2",
+            "CDKN2B_E1",
+            None,
+            "chr9:520001-520100",
+            ".",
+            "CDKN2B_E2",
+            "MTAP_E1",
+            "PTEN_E1",
+        ],
+    )
+    assert targets["region"].tolist() == [
+        "MTAP",
+        "CDKN2A",
+        "CDKN2A",
+        "CDKN2B",
+        "",
+        "",
+        "",
+        "CDKN2B",
+        "MTAP",
+        "PTEN",
+    ]
+    np.testing.assert_array_equal(target_blocks(targets, 100_000), [0, 1, 1, 2, 3, 3, 3, 4, 5, 6])
+    np.testing.assert_array_equal(target_blocks(targets, 50_000), [0, 1, 1, 2, 3, 3, 4, 5, 6, 7])
 
 
 def offset_members(taus, per_block, m, seed, factors=None, rho=0.5, sigma=0.2):
@@ -684,15 +728,18 @@ def test_segment_run_with_gene_offsets():
     assert result.correlation.pairs["shrunk"].median() > np.median(result.rho[same])
     # No CNV: few samples get a breakpoint, and t is calibrated.
     assert (result.samples["breakpoints"] > 0).mean() <= 0.15
-    whole = result.segments[result.segments["targets"] == 60]
-    assert len(whole) > 0.8 * 6 * 40
-    assert whole["t"].std() == pytest.approx(1, abs=0.25)
-    # A segment over two genes: its variance has the offsets of both, at least
-    # 1 / (1 / tau1^2 + 1 / tau2^2).
-    tau = result.offsets["tau"].to_numpy().reshape(6, 2)
-    bound = np.sqrt(1 / (1 / tau[:, 0] ** 2 + 1 / tau[:, 1] ** 2))
-    chromosome = whole["chrom"].str.removeprefix("chr").astype(int).to_numpy() - 1
-    assert (whole["se"].to_numpy() >= bound[chromosome] * (1 - 1e-9)).all()
+    # Segments never span two genes; most are whole genes.
+    block = result.blocks[result.bounds]
+    assert (block[:, 0] == block[:, 1]).all()
+    whole = result.segments["targets"] == 30
+    assert whole.mean() > 0.9
+    assert result.segments.loc[whole, "t"].std() == pytest.approx(1, abs=0.25)
+    # The variance of a segment includes the offset of its gene.
+    tau = result.offsets["tau"].to_numpy()[block[:, 0]]
+    assert (result.segments["se"].to_numpy() >= tau * (1 - 1e-9)).all()
+    # Sample by sample, in genomic order.
+    order = result.segments["sample"].map({s: i for i, s in enumerate(pon.log2_ratio.columns)})
+    assert (np.diff(order.to_numpy()) >= 0).all()
 
 
 def test_segment_config_validation():

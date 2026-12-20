@@ -139,6 +139,14 @@
   function changeLabel(i) {
     return CLASS_LABEL[C.class[i]] || C.class[i] || (isLoss(i) ? "Loss" : "Gain");
   }
+  // What a call covers: its arms for the test of an arm, its genes otherwise.
+  function callGenes(i) {
+    const genes = (C.genes[i] || "").split(",").filter(Boolean);
+    if (C.source[i] === "arm" && C.arm[i]) {
+      return C.arm[i].split(",").join(", ") + " (" + plural(genes.length, "gene") + ")";
+    }
+    return genes.join(", ");
+  }
   function copies(x) {
     // Two decimals below 10 copies, fewer above: 2.79, 16.1, 211.
     return num(x, !isNum(x) || Math.abs(x) < 9.995 ? 2 : Math.abs(x) < 99.95 ? 1 : 0);
@@ -352,7 +360,7 @@
     // What is needed to read a call comes first, so that it stays in view on a narrow screen.
     const columns = [
       { key: "sample", label: "Sample", value: (i) => S.name[C.sample[i]] },
-      { key: "genes", label: "Genes", wrap: true, value: (i) => list(C.genes[i]) },
+      { key: "genes", label: "Genes", wrap: true, value: (i) => callGenes(i) },
       hasExons ? { key: "exons", label: "Exons", wrap: true, value: (i) => list(C.exons[i]) } : null,
       { key: "change", label: "Change", value: (i) => changeLabel(i),
         cell: (i) => [keyLine(callColor(i)), changeLabel(i)] },
@@ -630,7 +638,7 @@
       ctx.fillStyle = passes(i) ? color : alpha(color, 0.45);
       const bar = state.call === i ? 5 : 3;
       ctx.fillRect(xa, m.top - bar - 2, w, bar);
-      const label = (C.genes[i] ? C.genes[i].split(",").join(", ") + " " : "") + changeLabel(i).toLowerCase();
+      const label = (C.genes[i] ? callGenes(i) + " " : "") + changeLabel(i).toLowerCase();
       ctx.font = FONT;
       if (ctx.measureText(label).width + 4 < Math.max(w, 0)) {
         ctx.fillStyle = colors.secondary;
@@ -770,7 +778,7 @@
       const i = state.call;
       const exons = C.exons[i] ? " exons " + C.exons[i] : "";
       const copyText = germline && isNum(C.copy_number[i]) ? ", " + copies(C.copy_number[i]) + " copies" : "";
-      return (C.genes[i] || locus(C.chrom[i], C.start[i], C.end[i])) + exons + ": " +
+      return (C.genes[i] ? callGenes(i) : locus(C.chrom[i], C.start[i], C.end[i])) + exons + ": " +
         changeLabel(i).toLowerCase() + copyText + " in " + S.name[s] + " (" + filterText(i) + ")";
     }
     const gene = state.gene !== null ? state.gene : T.gene[state.region[0]];

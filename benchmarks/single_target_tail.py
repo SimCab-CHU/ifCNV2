@@ -37,7 +37,6 @@ from ifcnv.noise import fit_noise
 from ifcnv.normalize import normalize
 from ifcnv.pon import select_pon
 from ifcnv.segment import segment_run
-from ifcnv.targets import make_targets
 
 THRESHOLDS = (1e-2, 1e-3, 1e-4, 1e-5)
 
@@ -106,8 +105,6 @@ def main() -> None:
     logging.getLogger("ifcnv").setLevel(logging.ERROR)
 
     targets, gene, rho = make_panel()
-    names = [f"G{g:02d}_{name}" for g, name in zip(gene, targets["name"], strict=True)]
-    targets = make_targets(targets["chrom"], targets["start"], targets["end"], names)
     n = args.samples
     tests, samples, priors = [], [], []
     for tau in args.taus:

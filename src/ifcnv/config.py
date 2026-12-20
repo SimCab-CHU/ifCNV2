@@ -19,8 +19,9 @@ AssignMode = Literal["overlap", "best"]
 SampleNameSource = Literal["file", "rg"]
 Profile = Literal["germline", "somatic"]
 
-#: The error rate of a sample is split between the breakpoints, the levels of
-#: segments and single targets (``ifcnv.call``).
+#: The error rate of a sample is split between the breakpoints within genes,
+#: the levels of genes and segments, and single targets (``ifcnv.call``); a
+#: fourth part goes to the levels of chromosome arms when the panel covers one.
 ALPHA_PARTS = 3
 
 #: Fewest simulated profiles above the breakpoint penalty.
@@ -231,7 +232,7 @@ class SegmentConfig:
             breakpoint, and so the smallest change that can be detected.
         simulations: Profiles without CNV simulated to calibrate the penalty.
             The cost grows with the square of the number of targets per
-            chromosome.
+            gene.
         seed: Seed of the simulations.
         correlation_gaps: Gaps between neighbouring targets, in bases, that cut
             their pairs into distance classes for the correlation; a gap below
@@ -243,9 +244,11 @@ class SegmentConfig:
             fewer, every pair gets its class value.
         clip: z-scores are clipped at +-clip when correlations are estimated.
         max_rho: Largest correlation between neighbouring targets.
-        block_gap: Targets at least this many bases apart belong to different
-            blocks (roughly, genes): each block carries its own offset, and the
-            noise of different blocks is independent.
+        block_gap: Blocks are genes (runs of targets with the same region);
+            targets without a gene at least this many bases apart belong to
+            different blocks. Each block carries its own offset, the noise of
+            different blocks is independent, and segments never span two
+            blocks.
         min_block_targets: Fewest targets of a block for it to enter the
             estimate of the offset variance.
         min_within_sd: Smallest share of a target's standard deviation that is
@@ -323,9 +326,10 @@ class CallConfig:
             ``"somatic"`` gives it a class from log2 thresholds, after an
             optional correction for the purity of the sample.
         alpha: Probability that a sample without CNV, whose noise follows the
-            model, gets at least one call. It is split in three equal parts
-            (Bonferroni): the breakpoints of the segmentation, the levels of
-            segments and single targets.
+            model, gets at least one call. It is split in equal parts
+            (Bonferroni): the breakpoints within genes, the levels of genes
+            and segments, single targets, and, when some arm is covered, the
+            levels of chromosome arms.
         thresholds: Somatic profile: upper bounds of the log2 ratio (after the
             purity correction) of a deep deletion, a loss, a neutral level and a
             gain; above the last one, an amplification. CNVkit's defaults.
@@ -348,6 +352,11 @@ class CallConfig:
             model of the segmentation gives it.
         lod_level: Germline profile: probability of a call at which the limit
             of detection of each exon is given (``ifcnv.lod``).
+        genome: Genome build of the targets (``hg19`` or ``hg38``), which
+            places the centromeres; None: no test of chromosome arms.
+        min_arm_coverage: An arm is tested when its targets span more than
+            this share of its length, and come from at least two genes
+            (``ifcnv.arms``).
     """
 
     profile: Profile = "germline"
@@ -361,8 +370,16 @@ class CallConfig:
     max_iterations: int = 10
     min_contrast_members: int = 5
     lod_level: float = 0.95
+    genome: str | None = None
+    min_arm_coverage: float = 0.5
 
     def __post_init__(self) -> None:
+        from ifcnv.arms import genome_build
+
+        if self.genome is not None:
+            object.__setattr__(self, "genome", genome_build(self.genome))
+        if not 0 <= self.min_arm_coverage < 1:
+            raise InputError(f"min_arm_coverage must be in [0, 1), got {self.min_arm_coverage}")
         if self.profile not in ("germline", "somatic"):
             raise InputError(f"profile must be 'germline' or 'somatic', got {self.profile!r}")
         if not 0 < self.alpha < 1:
@@ -396,18 +413,21 @@ class CallConfig:
         if not 0.5 <= self.lod_level < 1:
             raise InputError(f"lod_level must be in [0.5, 1), got {self.lod_level}")
 
-    def segment_config(self, simulations: int | None = None, seed: int = 0) -> SegmentConfig:
+    def segment_config(
+        self, simulations: int | None = None, seed: int = 0, parts: int = ALPHA_PARTS
+    ) -> SegmentConfig:
         """Settings of the segmentation of a call: the breakpoints get
-        alpha / ALPHA_PARTS, with enough simulated profiles to set that
-        quantile (by default the default number, or more for a small alpha)."""
-        level = self.alpha / ALPHA_PARTS
+        alpha / parts (``ifcnv.call.alpha_parts``), with enough simulated
+        profiles to set that quantile (by default the default number, or more
+        for a small alpha)."""
+        level = self.alpha / parts
         needed = _simulations_needed(level)
         if simulations is None:
             simulations = max(SegmentConfig().simulations, needed)
         elif simulations < needed:
             raise InputError(
                 f"{simulations} simulations are too few for alpha = {self.alpha} "
-                f"(alpha / {ALPHA_PARTS} for the breakpoints): use at least {needed}"
+                f"(alpha / {parts} for the breakpoints): use at least {needed}"
             )
         return SegmentConfig(alpha=level, simulations=simulations, seed=seed)
 

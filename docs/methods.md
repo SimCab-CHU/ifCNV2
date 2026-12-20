@@ -58,7 +58,7 @@ Forest (Liu *et al.* 2008) finds normal. Everything else is new:
 | 2 | `pon` | Intra-run panel of normals (PoN): multivariate Isolation Forest, repeated until stable | `pon.tsv`, `log2_ratio.tsv` |
 | 3 | `noise` | Per-target variance on the PoN, moderated by empirical Bayes along depth; per-sample noise factor | `noise_targets.tsv`, `z_score.tsv` |
 | 4 | `segment` | Optimal partitioning under a Gauss-Markov model of the noise with gene offsets; penalty calibrated by simulation | `segments.tsv`, `correlation.tsv`, `offsets.tsv` |
-| 5 | `call` | Tests of segments and single targets against each sample's baseline, with a family-wise error rate per sample; copy numbers or classes; flags | `calls.tsv`, `vcf/`, `genes.tsv`, `samples.tsv` |
+| 5 | `call` | Tests of units (genes and pieces of genes), single targets and chromosome arms against each sample's baseline, with a family-wise error rate per sample; copy numbers or classes; flags | `calls.tsv`, `vcf/`, `genes.tsv`, `samples.tsv` |
 | 6 | `report` | Self-contained HTML report | `report.html` |
 
 Each command writes a provenance file (`provenance_count.json`,
@@ -73,7 +73,7 @@ seed per run; every threshold is an option with a documented default.
 
 | Symbol | Meaning |
 |---|---|
-| *t*, *j*, *b* | target (in genomic order), sample, block (a run of targets less than 100 kb apart: roughly a gene) |
+| *t*, *j*, *b* | target (in genomic order), sample, block: a gene (for targets without a gene name, a run of targets less than 100 kb apart) |
 | *y*<sub>*tj*</sub> | fragment count |
 | *f*<sub>*j*</sub> | size factor |
 | *d*<sub>*tj*</sub> | log2 depth, log2((*y* + 0.5) / *f*) |
@@ -85,7 +85,7 @@ seed per run; every threshold is an option with a documented default.
 | *n*<sub>eff</sub> | effective number of independent targets of a run of targets |
 | *β* | penalty of a breakpoint |
 | *α* | probability that a sample without CNV gets a call (`--alpha`) |
-| *n*, *K* | single targets tested and segments tested in a sample |
+| *n*, *K*, *A* | single targets, units (genes and pieces of genes) and chromosome arms tested in a sample |
 | *λ* | expected count of a target (count model, section 3) |
 | *φ* | dispersion of the counts (natural-log scale) |
 | Δ | expected log2 change of a CNV |
@@ -158,7 +158,7 @@ averages out, the shared part does not. ifCNV 2 models both (section 8):
   *n*<sub>eff</sub> = 1 + Σ (1 − *ρ*<sub>*t*</sub>)/(1 + *ρ*<sub>*t*</sub>)
   over its pairs. For a constant *ρ* this is exact: the precision of the
   GLS mean is (*L* − (*L* − 2)*ρ*)/((1 + *ρ*)σ²). `segments.tsv` reports
-  *n*<sub>eff</sub> for every segment.
+  *n*<sub>eff</sub> for every unit.
 - **Long range.** The gene offsets *o*<sub>*bj*</sub>, of variance
   τ²<sub>*b*</sub>, are shared by all the targets of block *b*: they are
   the floor σ²<sub>corr</sub> within a gene.
@@ -203,23 +203,25 @@ gives the threshold *z*\* = Φ⁻¹(1 − α/(2*M*)): 3.89 for *M* = 500 and 5.1
 for *M* = 2 × 10⁵, at α = 0.05.
 
 ifCNV 2 sets the error per sample, since the error that matters is a false
-call in one patient's report, and splits α in three equal parts
-(section 9.1):
+call in one patient's report, and splits α in *F* equal parts: *F* = 3,
+or 4 when the panel covers a chromosome arm (section 9.1):
 
-- **Single targets:** *M* = *n* targets tested, share α/3, so
-  *q*<sub>1</sub> = *t*<sup>−1</sup><sub>df</sub>(1 − α/(6*n*)).
-- **Segment levels:** *M* = *K* segments, so
-  *q*<sub>*K*</sub> = *t*<sup>−1</sup><sub>df</sub>(1 − α/(6*K*)).
-- **Breakpoints:** a penalty *β* calibrated by simulation (section 8.7).
-  An event that needs *k* breakpoints (0, 1 or 2) must reach roughly
-  *Z*² > *kβ*.
+- **Single targets:** *M* = *n* targets tested, share α/*F*, so
+  *q*<sub>1</sub> = *t*<sup>−1</sup><sub>df</sub>(1 − α/(2*Fn*)).
+- **Levels of units:** *M* = *K* units (genes, and pieces of genes), so
+  *q*<sub>*K*</sub> = *t*<sup>−1</sup><sub>df</sub>(1 − α/(2*FK*)).
+- **Breakpoints within genes:** a penalty *β* calibrated by simulation
+  (section 8.7). An event that needs *k* breakpoints (0, 1 or 2) must reach
+  roughly *Z*² > *kβ*.
+- **Arms**, when the panel covers one: *M* = *A* arms, so
+  *q*<sub>*A*</sub> = *t*<sup>−1</sup><sub>df</sub>(1 − α/(2*FA*)).
 
 The variances are estimated on few samples, so the tests use Student's *t*,
 whose tail moves *q*<sub>1</sub> far out (Table 1). This is the price of an
 intra-run reference: the degrees of freedom of a target's variance are those
 of its PoN members, plus those of the prior (section 7.6).
 
-**Table 1.** Single-target threshold *q*<sub>1</sub> at α = 0.05.
+**Table 1.** Single-target threshold *q*<sub>1</sub> at α = 0.05 (*F* = 3).
 
 | Targets tested *n* | df 12 | df 20 | df 40 | Known variances |
 |---|---|---|---|---|
@@ -617,8 +619,20 @@ $$x_{t} = \mu_t + o_{b(t)} + e_t$$
   and *ρ*<sub>*t*</sub> is the correlation of targets *t* and *t* + 1;
   targets further apart correlate at the product of the *ρ* between them.
 
-Blocks are runs of targets less than 100 kb apart on one chromosome. ifCNV
-0.2 judged runs of targets by permutation, as circular binary segmentation
+Blocks are genes: runs of consecutive targets of one chromosome with the
+same region, read from the target names (`--region-field`). Targets whose
+name gives no region (a backbone, intergenic targets) form blocks of
+targets less than 100 kb apart. Breakpoints are searched within blocks
+only: each block of each sample is partitioned on its own, and a segment
+absorbs the offset of its block in its level. A panel measures nothing
+between two genes, and the test of each gene against the baseline of its
+sample (section 9) says whether their levels differ. Until commit 17a67be,
+whole chromosomes were partitioned and a segment could span several blocks;
+per gene, the calibration of the penalty and the segmentation are 10 to 40
+times faster on panels of genes of 25 targets (D§9). What is lost: a change
+of several genes, too weak in each gene to be called, is no longer pooled by
+one segment, unless the panel covers its chromosome arm (section 9.11).
+ifCNV 0.2 judged runs of targets by permutation, as circular binary segmentation
 does (Olshen *et al.* 2004; Venkatraman and Olshen 2007), which takes them as
 exchangeable. Coverage noise is not exchangeable: microarrays already
 showed waves of correlated noise along the genome (Marioni *et al.* 2007;
@@ -743,8 +757,8 @@ chain raises the log-determinant by this amount), plus *β* per breakpoint.
 ### 8.5 Optimal partitioning
 
 The partition of least cost is found exactly by optimal partitioning
-(Jackson *et al.* 2005), in O(*n*²) per chromosome of *n* targets,
-vectorised over samples. PELT's pruning (Killick *et al.* 2012) does not
+(Jackson *et al.* 2005), in O(*n*<sub>*b*</sub>²) per block of
+*n*<sub>*b*</sub> targets, vectorised over samples. PELT's pruning (Killick *et al.* 2012) does not
 apply: it needs a bound on how much cutting a segment can raise its cost,
 and cutting the chain replaces a conditional likelihood by a marginal one,
 which can raise it by any amount. Chakar *et al.* (2017) segment an AR(1)
@@ -753,14 +767,17 @@ series after decorrelating it. The model here applies the same idea with one
 
 ### 8.6 Outputs
 
-`segments.tsv` gives, for each segment:
+`segments.tsv` gives, for each unit of each sample (a gene, or a piece of
+a gene between breakpoints):
 
-- its first and last targets;
+- its first and last targets and its gene;
 - *n*<sub>eff</sub>;
 - its GLS level;
-- its standard error, offsets included: √(1/Σ*cc* + τ²<sub>*b*</sub>) within
-  a block, √(1/Σω) across blocks;
-- *t*.
+- its standard error, the offset of its block included:
+  √(1/Σ*cc* + τ²<sub>*b*</sub>);
+- *t*;
+- its test against the baseline of the sample (section 9): level, standard
+  error, *t*, degrees of freedom, *p*<sub>adj</sub> and significance.
 
 `correlation.tsv` and `offsets.tsv` give the fitted *ρ* and τ<sub>*b*</sub>.
 In `pon.tsv`, the correlation between neighbouring whitened residuals is
@@ -769,25 +786,28 @@ reported per sample (near 0 when the model fits).
 ### 8.7 Penalty
 
 *β* is set so that a sample without CNV, whose noise follows the model, gets
-a breakpoint with probability α/3:
+a breakpoint within a gene with probability α/*F*:
 
 1. Draw *S* profiles from the fitted model: an offset N(0, τ²<sub>*b*</sub>)
    per block, plus the chain with the run's *ρ* and the σ<sub>*t*</sub> of a
-   sample of factor 1. *S* = max(1000, ⌈15/α⌉), so that at least 5 profiles
-   lie above the quantile.
+   sample of factor 1; the offsets do not matter, since a segment absorbs
+   the offset of its block. *S* = max(1000, ⌈5*F*/α⌉), so that at least 5
+   profiles lie above the quantile.
 2. For each profile, compute its critical penalty: the largest gain per
-   breakpoint of a partition with one or two breakpoints, maximised over the
-   chromosomes.
-3. *β* is the (1 − α/3) quantile of the critical penalties.
+   breakpoint of a partition of one of its blocks with one or two
+   breakpoints.
+3. *β* is the (1 − α/*F*) quantile of the critical penalties.
 
 A null profile whose best partition has three or more breakpoints, while
-none with one or two beats the whole chain, is missed. On profiles drawn
+none with one or two beats the whole gene, is missed. On profiles drawn
 from models fitted to simulated runs, the share that gets a breakpoint is
-0.044 to 0.069 when *β* is calibrated at 0.05 (D§9).
+0.036 to 0.054 when *β* is calibrated at α = 0.05, and 0.007 to 0.018 at
+α = 0.01 (D§9).
 
-In the example run (full pipeline, α = 0.05), *β* = 15.0. An event
-inside a chromosome needs two breakpoints, roughly |*Z*| > √(2*β*) = 5.5;
-one at a chromosome end needs one, |*Z*| > √*β* = 3.9. *Z* is the deviation
+In the example run (full pipeline, α = 0.05), *β* = 15.4. An event
+inside a gene needs two breakpoints, roughly |*Z*| > √(2*β*) = 5.5;
+one at an end of its gene needs one, |*Z*| > √*β* = 3.9. A change of a
+whole gene needs none: it is tested as a unit (section 9). *Z* is the deviation
 in units of its standard error given the neighbours.
 
 ## 9. Calls
@@ -795,20 +815,23 @@ in units of its standard error given the neighbours.
 ### 9.1 Error rate per sample (D§10)
 
 `--alpha` (0.05) is the probability that a sample without CNV gets a call.
-It is split in three equal parts (Bonferroni; Dunn 1961):
+It is split in *F* equal parts (Bonferroni; Dunn 1961), *F* = 3, or 4 when
+the panel covers a chromosome arm (section 9.11):
 
 | Family | Error | Rule |
 |---|---|---|
-| Breakpoints | α/3 | penalty *β* (section 8.7) |
-| Segment levels | α/3 | *p*<sub>adj</sub> = min(1, 3*Kp*), *K* segments of the sample |
-| Single targets | α/3 | *p*<sub>adj</sub> = min(1, 3*np*), *n* targets tested |
+| Breakpoints within genes | α/*F* | penalty *β* (section 8.7) |
+| Levels of units | α/*F* | *p*<sub>adj</sub> = min(1, *FKp*), *K* units of the sample |
+| Single targets | α/*F* | *p*<sub>adj</sub> = min(1, *Fnp*), *n* targets tested |
+| Arms (when covered) | α/*F* | *p*<sub>adj</sub> = min(1, *FAp*), *A* arms tested |
 
-The argument: in a sample without CNV, the segmentation finds no breakpoint
-with probability 1 − α/3. Its segments are then its chromosomes, fixed in
-advance, and each family of tests makes a false call with probability at
-most α/3.
+The units of a sample are its genes, whole, and the pieces of the genes in
+which it has a breakpoint. The argument: in a sample without CNV, the
+segmentation finds no breakpoint with probability 1 − α/*F*. Its units are
+then its genes, fixed in advance, and each family of tests makes a false
+call with probability at most α/*F*.
 
-When a sample has breakpoints, its segments are chosen from the data that
+When a sample has breakpoints, its pieces are chosen from the data that
 test them, so their tests are optimistic (Jewell *et al.* 2022):
 *p*<sub>adj</sub> then ranks that sample's calls rather than giving their
 error rate. A family-wise rate is used, not a false discovery rate
@@ -823,11 +846,12 @@ targets, as CNVkit's `call --center` does (Talevich *et al.* 2016; CNVkit
 documentation):
 
 - The baseline is the GLS level (section 9.3) of the sample's autosomal
-  targets outside significant segments.
-- It is found by iteration. The first pass leaves out the segments
-  significant against 0. Every segment is then tested against the baseline,
-  and the baseline recomputed without the significant segments, until these
-  no longer change (at most 10 iterations; flag `unstable` otherwise).
+  units that are neither significant nor on a significant arm.
+- It is found by iteration. The first pass leaves out the units
+  significant against 0. Every unit and covered arm is then tested against
+  the baseline, and the baseline recomputed without the significant ones,
+  until these no longer change (at most 10 iterations; flag `unstable`
+  otherwise).
 - `neutral_share` is the share of autosomal targets in the baseline. Below
   0.5, the sample is flagged `baseline`.
 - X and Y never enter the baseline; they are tested against it with their
@@ -835,20 +859,20 @@ documentation):
 - A sample without neutral autosomal targets is tested against 0 (flag
   `uncentred`).
 
-### 9.3 Level of a segment and contrast
+### 9.3 Level of a unit and contrast
 
 The level of a set of targets is the GLS mean of section 8.4. In each block,
 the part of the set has mean *cw*<sub>*b*</sub>/*cc*<sub>*b*</sub>, weighted
 by ω<sub>*b*</sub> = 1/(1/*cc*<sub>*b*</sub> + τ²<sub>*b*</sub>), with the
-weights scaled to sum to 1. A segment *S* is compared with the baseline *B*
-by the contrast
+weights scaled to sum to 1. A unit *S* (or an arm, or units merged into a
+call) is compared with the baseline *B* by the contrast
 
 $$L = \hat\mu(S) - \hat\mu(B), \qquad \mathrm{Var}(L) = N_S + N_B + v$$
 
 where *N* is the noise of each level and *v* the variance of **d**′**o**: **o**
 holds the blocks' offsets and **d** the differences between the blocks'
-weights in *S* and in *B*. The level of a segment is tested against the
-baseline, not against the rest of its gene, since a CNV elsewhere in the
+weights in *S* and in *B*. The level of a piece of a gene is tested against
+the baseline, not against the rest of its gene, since a CNV elsewhere in the
 gene would bias such a contrast (D§9).
 
 ### 9.4 Variance of the offsets
@@ -894,7 +918,7 @@ The segmentation misses most one-target changes, which need |*Z*| > √(2*β*).
 Single targets are therefore tested apart:
 
 - **Where.** Within each run of targets of one block outside significant
-  segments, of at least two targets, with no missing value.
+  units, of at least two targets, with no missing value.
 - **Model.** For target *i* of the run, **x** = μ**1** + δ**e**<sub>*i*</sub>
   + noise, under the chain. With *Q* the inverse covariance of the run and
   *M* = *Q* − *Q***11**′*Q*/**1**′*Q***1**:
@@ -905,7 +929,7 @@ $$\hat\delta = \frac{e_i' M x}{e_i' M e_i}, \qquad \mathrm{Var}(\hat\delta) = \f
 - **Cost.** The whitening has two non-zero terms per column, so all the
   targets of a run cost O(*n*).
 - **Test.** δ̂/SE is compared with Student's *t* on df<sub>*t*</sub>.
-  A target is called when min(1, 3*np*) < α (*n* targets tested in the
+  A target is called when min(1, *Fnp*) < α (*n* targets tested in the
   sample) and its state is not neutral; the call is flagged `single_target`.
 - **Why Student's *t*.** In simulated runs of 12 samples, the normal
   distribution gave 8 to 21 % of the samples without CNV a false
@@ -935,10 +959,10 @@ baseline, with standard error *se*, *df* degrees of freedom and
   ends of the range);
 - `intermediate`: below 6 copies, more than 0.25 copies from `cn`, with a 95
   % interval that excludes `cn`. This covers a mosaic or subclonal change, a
-  change of part of the segment, or a wrong baseline;
+  change of part of the unit, or a wrong baseline;
 - the state: `deep_deletion` (cn 0), `loss` (cn < *P*), `neutral`,
   `gain` (cn < 2*P*) or `amplification`. An intermediate change with cn = *P*
-  is a loss or a gain by its sign. Neutral segments are not called.
+  is a loss or a gain by its sign. Neutral units and arms are not called.
 
 **Somatic profile** (`--profile somatic`). An optional purity per sample
 (`--purity`; 1 otherwise) corrects the ratio,
@@ -959,9 +983,13 @@ correction; `cn` is left empty.
 
 ### 9.8 Merging and annotation
 
-- Adjacent called segments in the same state (germline: the same cn;
-  somatic: the same class) are merged and tested again as one set; their
-  *p*<sub>adj</sub> is the largest of their parts.
+- Adjacent called units of a chromosome in the same state (germline: the
+  same cn; somatic: the same class) are merged and tested again as one set,
+  as are the two arms of a chromosome; their *p*<sub>adj</sub> is the
+  largest of their parts. The calls of genes stay beside the call of their
+  arm.
+- `source` says which test made the call: `gene` (whole genes), `segment`
+  (pieces of genes, perhaps merged with whole genes), `arm` or `target`.
 - Genes and exons come from the target names. With `--annotation`, the
   names of the BED features that overlap a call are listed (beyond 20, the
   first and the last).
@@ -993,10 +1021,37 @@ One VCF 4.4 file per sample (Danecek *et al.* 2011; VCF specification):
   target, SVLEN = END − POS;
 - `IMPRECISE`, with `CIPOS` and `CIEND` reaching the neighbouring targets;
 - QUAL = −10 log10 *p*<sub>adj</sub> (at most 999);
-- INFO: `LOG2`, `SE`, `TARGETS`, `GENES`, `EXONS`, `SOURCE` (segment or
-  target), `CLASS`, `FLAGS`;
+- INFO: `LOG2`, `SE`, `TARGETS`, `GENES`, `EXONS`, `ARM`, `SOURCE` (gene,
+  segment, arm or target), `CLASS`, `FLAGS`;
 - FORMAT: `CN`, `CICN` and, germline, `CNQ` = −10 log10(1 − cn_probability).
   No GT, which a copy number does not give.
+
+### 9.11 Chromosome arms (`--genome`)
+
+A change of a whole arm in a fraction of the tumour cells shifts each gene
+little (a gain of one copy in 40 % of the cells is log2(1.2) = 0.26); its
+genes together carry more evidence. With `--genome hg19` or `hg38`:
+
+- The arms come from the cytoBand tables of the UCSC Genome Browser (Raney
+  *et al.* 2024): the p arm runs from the start of the chromosome to the
+  start of its q11 band, the q arm from there to its end. A target belongs
+  to the arm on which it starts.
+- An arm is covered when its targets span more than half of its length
+  (`min_arm_coverage`, as the minimum breadth of coverage of ASCETS, 0.5 by
+  default; Spurr *et al.* 2021) and come from at least two genes.
+- The level of an arm is the GLS level (9.3) of its units that are not
+  significant, when they come from two genes or more, against the baseline
+  without the arm: a focal change stays out of the level of its arm.
+- The arms take a fourth part of α (*F* = 4), with Bonferroni over the *A*
+  arms tested in the sample. They are found from the targets and the genome
+  alone, before the segmentation, whose penalty needs *F*.
+- A significant arm leaves the baseline (9.2). `arms.tsv` gives the test of
+  every covered arm of every sample.
+
+Panels of a few dozen genes cover no arm: the tumour panel of section 12
+spans at most 38 % of an arm (19p), and a panel of 31 genes of amyotrophic
+lateral sclerosis at most 31 % (5q). A panel with a backbone of probes
+along the chromosomes covers its arms.
 
 ## 10. Report
 
@@ -1049,8 +1104,7 @@ With known variances (approximate):
 
 - **Single target:** |Δ|/SE<sub>1</sub> ≥ *q*<sub>1</sub> + *z*<sub>*γ*</sub>.
 - **Event of several targets** that needs *k* breakpoints (0 if it spans
-  whole chromosomes of the panel, 1 at a chromosome end, 2 inside one), two
-  conditions:
+  whole genes, 1 at an end of its gene, 2 inside one), two conditions:
   - |Δ|/SE<sub>seg</sub> ≥ √(*kβ*) + *z*<sub>*γ*</sub> (when *k* ≥ 1), and
   - |Δ|/SE<sub>level</sub> ≥ *q*<sub>*K*</sub> + *z*<sub>*γ*</sub>.
 - **Floor:** SE<sub>level</sub> ≥ τ<sub>*b*</sub> (1 − *w*<sub>*b*</sub>),
@@ -1077,13 +1131,16 @@ run, germline profile:
     error SE<sub>1</sub>; it must exceed *q*<sub>1</sub> times its estimated
     standard error and the neutral band, the probability being averaged
     over 32 nodes of the χ² distribution of the variance (df<sub>*t*</sub>);
-  - *breakpoints, then the level*: cutting the segment that holds the exon
-    around it gains, in −2 log likelihood, a noncentral χ² with *k* degrees
-    of freedom (*k* = 0, 1 or 2 breakpoints) and noncentrality *d*²λ, λ
-    being the cost of the segment on the profile of a unit shift of the
-    exon; it must exceed *kβ* plus the cut costs (8.4). The level of the
-    exon is then tested against the baseline (9.3), with Bonferroni over the
-    segments of the sample plus *k*.
+  - *breakpoints, then the level*: cutting the piece of its gene that
+    holds the exon (the whole gene, when the sample has no breakpoint in
+    it) around the exon gains, in −2 log likelihood, a noncentral χ² with
+    *k* degrees of freedom (*k* = 0, 1 or 2 breakpoints: none for a gene of
+    one exon, one for an exon at an end of its gene) and noncentrality
+    *d*²λ, λ being the cost of the piece on the profile of a unit shift of
+    the exon, in which the offset of the gene cancels; it must exceed *kβ*
+    plus the cut costs (8.4). The level of the exon is then tested against
+    the baseline (9.3), with Bonferroni over the units of the sample plus
+    *k*.
 - **Limit of detection**: the copy number called with probability 0.95
   (`--lod-level`), by bisection on the log2 shift; "not reached" when even 6
   copies, or the loss of every copy, is not (Armbruster and Pry 2008).
@@ -1152,34 +1209,32 @@ quantified. The somatic framework note calls these two limits *s*<sub>2</sub>
 The example run has 387 targets in 5 genes on 4 chromosomes and 22 samples
 after quality control. Its PoN has 13 members (D§7 to D§10).
 
-- **Single targets.** In a sample without significant segment,
+- **Single targets.** In a sample without significant unit,
   *n* = 387 targets are tested, with df<sub>*t*</sub> = 12 + 5.7.
   The threshold is |*t*| > 5.38; it would be 4.09 with known variances.
-- **Breakpoints.** With *β* = 15.0, an event needs |*Z*| > 3.9 (one
-  breakpoint) or 5.5 (two).
+- **Breakpoints.** With *β* = 15.4, an event within a gene needs
+  |*Z*| > 3.9 (one breakpoint, at an end of the gene) or 5.5 (two).
 - **Whole genes.**
-  - PTEN (chr10), BRCA2 (chr13) and NF1 (chr17) are alone on their
-    chromosome. Their whole-gene changes need no breakpoint: they are
-    tested at *q*<sub>*K*</sub> = 3.53 (*K* = 4, df 12).
-  - PDGFRA and KIT share chr4: a change of one of them alone needs a
-    breakpoint.
-  - Taking SE = τ<sub>*b*</sub>, which gives an upper bound of the power:
+  - Each gene is a unit: a change of a whole gene needs no breakpoint, and
+    is tested at *q*<sub>*K*</sub> = 3.65 (*K* = 5 genes, df 12).
+  - Taking SE = τ<sub>*b*</sub>, which gives an upper bound of the power
+    (noncentral *t*, df 12):
 
 | Gene | τ<sub>*b*</sub> | Power, one-copy loss | Power, one-copy gain |
 |---|---|---|---|
 | PDGFRA | 0.091 | 1.00 | 0.99 |
 | KIT | 0.089 | 1.00 | 0.99 |
-| PTEN | 0.169 | 0.98 | 0.50 |
+| PTEN | 0.169 | 0.97 | 0.47 |
 | BRCA2 | 0.065 | 1.00 | 1.00 |
 | NF1 | 0.064 | 1.00 | 1.00 |
 
-  Power 0.9 needs τ<sub>*b*</sub> ≤ 0.199 for a loss and ≤ 0.116 for a
+  Power 0.9 needs τ<sub>*b*</sub> ≤ 0.193 for a loss and ≤ 0.113 for a
   gain. A whole-gene gain of PTEN is found about one time in two. Its τ is
   large, perhaps because some members carry PTEN changes (D§9).
 
 The simulations measure power empirically (section 12, D§10): for example,
-whole-gene gains are found in 95 to 100 % of runs at τ ≤ 0.07, and in 27 to
-38 % at τ = 0.15. That agrees with the floor: a gain of 0.585 at
+whole-gene gains are found in 100 % of runs at τ ≤ 0.07, and in 56 % at
+τ = 0.15. That agrees with the floor: a gain of 0.585 at
 τ = 0.15 is only 3.9 offset standard deviations, close to the threshold of a
 level test before the noise of the targets is even added.
 
@@ -1191,13 +1246,13 @@ All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10, D�
 |---|---|---|
 | `pon_simulation.py` | Poisson counts, 300 targets on 10 chromosomes, depths 0.5-2; *n* = 12, 24, 48; 8 abnormal samples per run (amplifications, deletions of 1-5 targets, gains, extra noise, shallow, homozygous deletions) and a null twin; 20 replicates | From *n* = 24, every abnormal sample leaves the PoN; normal samples left out: 0-2 % (abnormal runs), 25-39 % (null runs); the cost of a smaller PoN is √(1 + π/(2*m*)) |
 | `noise_simulation.py` | 600 targets with target-specific extra-Poisson noise; 5 % hypervariable (3× noise), 3 % dropouts; 10 replicates | SD of *z*: 0.95-0.99 (ordinary targets), 1.00-1.11 for hypervariable targets with the own-variance rule (1.10-1.31 if all are moderated) |
-| `segment_simulation.py` | 599 amplicons, 15 genes of 8-20 exons, 1-4 overlapping amplicons per exon; chain *ρ* 0.85 within exons (0 for 10 % of pairs), 0.3 between exons; offsets τ ∈ {0, 0.07, 0.15}, equal or spread between genes; CNVs of 1, 2, 5, 20 targets; 10 runs per scenario | False breakpoints (calibrated at 0.05): 5.5 % (τ = 0) to 12.9 % (τ = 0.15, spread), against 68-82 % with independent targets; *t* of whole genes calibrated (SD 0.79-1.08) |
-| `call_simulation.py` | The whole of `ifcnv call --profile germline` on the panels above; CNVs of 1, 2, 3, 5, 10 targets or whole genes, loss or gain; 20 runs per scenario; *n* = 12, 24, 48 | Calls in samples without CNV, α = 0.05: PoN members 0.080-0.099; outside the PoN 0.102-0.164; all 0.091-0.101, half from single targets. Sensitivity in Table 4 |
+| `segment_simulation.py` | 599 amplicons, 15 genes of 8-20 exons, 1-4 overlapping amplicons per exon; chain *ρ* 0.85 within exons (0 for 10 % of pairs), 0.3 between exons; offsets τ ∈ {0, 0.07, 0.15}, equal or spread between genes; CNVs of 1, 2, 5, 20 targets; 10 runs per scenario | Breakpoints within genes in samples without CNV (penalty calibrated at 0.05): 15-19 % with the fitted model, 3.6-5.4 % on profiles drawn from it, 72-89 % with independent targets; *t* of whole genes: SD 1.00-1.08 (shared τ), 1.09-1.23 (spread) |
+| `call_simulation.py` | The whole of `ifcnv call --profile germline` on the panels above; CNVs of 1, 2, 3, 5, 10 targets or whole genes, loss or gain; 20 runs per scenario; *n* = 12, 24, 48 | Calls in samples without CNV, α = 0.05: PoN members 0.081-0.107; outside the PoN 0.086-0.140; all 0.089-0.111, a third to a half from single targets. Sensitivity in Table 4 |
 | `offset_variance_simulation.py` | Level tests with *v* estimated on 10-40 members | One-pass trimming: 0.90-1.02 × nominal rate |
 | `single_target_forest.py` | *z*-test against Isolation Forests, same error rate | Section 9.6 |
 | `single_target_tail.py` | Runs of 24 samples without CNV on the panels above, τ ∈ {0, 0.07, 0.15}; 10 runs per τ | Prior degrees of freedom *d*<sub>0</sub>: 7-16 at τ = 0, 22-94 at τ = 0.15; single-target *p* < 10<sup>−4</sup>: 1.3-2.3 × expected at τ ≤ 0.07, 3.4-5.6 × at τ = 0.15; 0.7-1.8 × with the target's own degrees of freedom |
-| `lod_simulation.py` | Runs of 24 samples: 6 chromosomes × 4 genes × 10 exons of 1 or 3 targets; Gaussian noise (SD 0.15 or 0.25, correlation 0.6 between neighbours, τ = 0.04); per run, 4 one-copy CNVs of one exon (all losses or all gains) against the same run without CNV; 40 runs per exon size, noise and change (1,280 exons) | Mean predicted power within 0.03 of the fraction detected; predicted ≥ 0.95: 98.2 % detected (341 exons); too steep near the single-target threshold (0.92 predicted, 0.80 detected between 0.9 and 0.95); PoN members whose CNV made a target keep its own variance: 57 % detected, 56 % predicted (286 exons); no exon with a missed CNV `negative` (569: 382 `suggestive`, 185 `low_power`, 2 `ambiguous`) |
-| `tumour_panel_simulation.py` | `ifcnv call --profile somatic` on runs of 24 tumour samples: 30 cancer genes, one target per coding exon (438 targets, hg38); Poisson-lognormal counts with the noise of the example run (σ 0.237, ρ 0.64, τ 0.072; 3 samples per run with a noise factor of 2-3; a GC curve per sample); 13 events, each in one sample (homozygous deletions of CDKN2A and of MTAP-CDKN2A-CDKN2B; amplifications of EGFR at 10 copies, with or without EGFRvIII, of MET at 6 and of ERBB2 in half of the tumour cells; deletions of 2 exons of BRCA2 and gains of 1 exon of LDLR, germline or somatic; gain of chromosome 7; losses of 3p and PTEN); purities 0.20-0.70, given as none, as a pathologist's estimate or exact; ifCNV 0.2 on the same counts; 100 runs at this noise and 100 at half of it | Table 5. False `PASS` calls: 0.059 per sample (ifCNV 0.2: 0.019); with a purity, 79-89 % of them are classed `deep_deletion` or `amplification`. Germline changes get somatic classes: with the exact purity, all the BRCA2 deletions found are `deep_deletion` and all the LDLR gains `amplification` |
+| `lod_simulation.py` | Runs of 24 samples: 6 chromosomes × 4 genes × 10 exons of 1 or 3 targets; Gaussian noise (SD 0.15 or 0.25, correlation 0.6 between neighbours, τ = 0.04); per run, 4 one-copy CNVs of one exon (all losses or all gains) against the same run without CNV; 40 runs per exon size, noise and change (1,280 exons) | Mean predicted power within 0.05 of the fraction detected; predicted ≥ 0.95: 98.6 % detected (341 exons); too steep near the single-target threshold (0.92 predicted, 0.80 detected between 0.9 and 0.95); PoN members whose CNV made a target keep its own variance: 62 % detected, 59 % predicted; no exon with a missed CNV `negative` (527: 341 `suggestive`, 184 `low_power`, 2 `ambiguous`) |
+| `tumour_panel_simulation.py` | `ifcnv call --profile somatic` on runs of 24 tumour samples: 30 cancer genes, one target per coding exon (438 targets, hg38); Poisson-lognormal counts with the noise of the example run (σ 0.237, ρ 0.64, τ 0.072; 3 samples per run with a noise factor of 2-3; a GC curve per sample); 13 events, each in one sample (homozygous deletions of CDKN2A and of MTAP-CDKN2A-CDKN2B; amplifications of EGFR at 10 copies, with or without EGFRvIII, of MET at 6 and of ERBB2 in half of the tumour cells; deletions of 2 exons of BRCA2 and gains of 1 exon of LDLR, germline or somatic; gain of chromosome 7; losses of 3p and PTEN); purities 0.20-0.70, given as none, as a pathologist's estimate or exact; ifCNV 0.2 on the same counts; 100 runs at this noise and 100 at half of it | Table 5. False `PASS` calls: 0.047 per sample (ifCNV 0.2: 0.019); with a purity, 84-99 % of them are classed `deep_deletion` or `amplification`. Germline changes get somatic classes: with the exact purity, all the BRCA2 deletions found are `deep_deletion` and all the LDLR gains `amplification` |
 
 **Table 4.** CNVs found (a call of the right type with a reciprocal
 overlap of at least 50 %), all offset scenarios and run sizes (*n* = 12, 24,
@@ -1205,12 +1260,12 @@ overlap of at least 50 %), all offset scenarios and run sizes (*n* = 12, 24,
 
 | CNV | Loss, α = 0.05 | Loss, α = 0.01 | Gain, α = 0.05 | Gain, α = 0.01 |
 |---|---|---|---|---|
-| 1 target | 0.93 | 0.88 | 0.48 | 0.36 |
-| 2 targets | 0.95 | 0.91 | 0.36 | 0.23 |
-| 3 targets | 0.93 | 0.90 | 0.49 | 0.33 |
-| 5 targets | 0.97 | 0.95 | 0.63 | 0.49 |
-| 10 targets | 0.98 | 0.97 | 0.77 | 0.64 |
-| Whole gene | 0.95 | 0.90 | 0.72 | 0.64 |
+| 1 target | 0.92 | 0.88 | 0.48 | 0.36 |
+| 2 targets | 0.95 | 0.91 | 0.35 | 0.24 |
+| 3 targets | 0.92 | 0.89 | 0.47 | 0.35 |
+| 5 targets | 0.97 | 0.94 | 0.60 | 0.50 |
+| 10 targets | 0.98 | 0.97 | 0.75 | 0.61 |
+| Whole gene | 0.97 | 0.94 | 0.81 | 0.71 |
 
 
 **Table 5.** Changes found in the simulated tumour panel (`PASS` calls of
@@ -1220,39 +1275,44 @@ they differ, without / with the pathologist's purity.
 
 | Change | Targets | ifCNV 2 | ifCNV 0.2 | ifCNV 2, half noise | ifCNV 0.2, half noise |
 |---|---|---|---|---|---|
-| CDKN2A homozygous deletion | 4 | 0.34 | 0.18 | 0.77 | 0.37 |
-| MTAP, CDKN2A, CDKN2B homozygous deletion | 14 | 0.72 | 0.22 | 0.85 | 0.43 |
-| EGFR amplification, 10 copies | 28 | 0.88 | 0.61 | 0.86 | 0.82 |
-| EGFR amplification with EGFRvIII | 28 | 0.87 | 0.47 | 0.89 / 0.88 | 0.78 |
-| MET amplification, 6 copies | 20 | 0.60 | 0.33 | 0.88 | 0.53 |
-| ERBB2 amplification, subclonal | 27 | 0.38 | 0.14 | 0.73 / 0.77 | 0.39 |
-| Chromosome 7 gain | 66 | 0.34 | 0 | 0.61 / 0.75 | 0 |
-| 3p loss | 14 | 0.08 | 0.02 | 0.42 / 0.45 | 0.05 |
-| PTEN heterozygous deletion | 9 | 0.04 | 0.03 | 0.28 / 0.31 | 0.06 |
-| BRCA2 deletion of 2 exons, somatic | 2 | 0.01 | 0 | 0.20 | 0 |
+| CDKN2A homozygous deletion | 4 | 0.37 | 0.18 | 0.75 | 0.37 |
+| MTAP, CDKN2A, CDKN2B homozygous deletion | 14 | 0.54 | 0.22 | 0.78 | 0.43 |
+| EGFR amplification, 10 copies | 28 | 0.84 | 0.61 | 0.64 / 0.61 | 0.82 |
+| EGFR amplification with EGFRvIII | 28 | 0.80 | 0.47 | 0.76 / 0.66 | 0.78 |
+| MET amplification, 6 copies | 20 | 0.76 | 0.33 | 0.87 / 0.88 | 0.53 |
+| ERBB2 amplification, subclonal | 27 | 0.58 | 0.14 | 0.79 | 0.39 |
+| Chromosome 7 gain | 66 | 0.01 | 0 | 0.34 / 0.26 | 0 |
+| 3p loss | 14 | 0.09 | 0.02 | 0.49 | 0.05 |
+| PTEN heterozygous deletion | 9 | 0.06 | 0.03 | 0.34 | 0.06 |
+| BRCA2 deletion of 2 exons, somatic | 2 | 0.01 | 0 | 0.19 | 0 |
 | LDLR gain of 1 exon, somatic | 1 | 0 | 0 | 0.07 | 0 |
-| BRCA2 deletion of 2 exons, germline | 2 | 0.43 | 0 | 0.85 | 0 |
-| LDLR gain of 1 exon, germline | 1 | 0.09 | 0 | 0.71 | 0 |
+| BRCA2 deletion of 2 exons, germline | 2 | 0.41 | 0 | 0.85 | 0 |
+| LDLR gain of 1 exon, germline | 1 | 0.08 | 0 | 0.71 | 0 |
 
-At this noise, the three ways of giving the purity find the same changes:
-purity enters neither the segmentation nor the tests, only the copy number
-and the class. With the pathologist's purity (the purity plus an error of
-SD 0.30, rounded to 10 %, which reproduces the errors measured by Smits *et
-al.* 2014), 88-100 % of the homozygous deletions and amplifications found
-get their class, against 38-100 % without purity. Some misses come from
-the segmentation rather than from the noise: a focal change left in a
-longer segment is diluted. Above a purity of 0.54, in samples without
-raised noise, the deletion of CDKN2A is missed in 6 runs of 31, each time
-left in the segment of chromosome 9; MET shares a segment with other genes
-of chromosome 7 in 47 runs of 100, and is then found in 17 % of them,
-against 98 % otherwise.
+At this noise, the three ways of giving the purity find nearly the same
+changes: purity enters neither the segmentation nor the tests, only the
+copy number and the class. With the pathologist's purity (the purity plus
+an error of SD 0.30, rounded to 10 %, which reproduces the errors measured
+by Smits *et al.* 2014), 93-100 % of the homozygous deletions and
+amplifications found get their class, against 48-99 % without purity.
 
-The full pipeline takes about 2.3 s for a simulated run of 48 samples and
-599 targets, without the limits of detection. It takes about 380 s for 48
-samples × 20,000 targets: about 250 s up to the calls, most of it in the
-segmentation, whose cost grows with the square of the targets per
-chromosome, and about 120 s for the limits of detection of the 960,000
-exons.
+Genes are the units of the calls. CDKN2A and MET are tested on their own in
+every run, and found more often than when whole chromosomes were segmented
+(commit 17a67be: 0.34 and 0.60 of the runs), but changes of several genes
+are tested gene by gene: the deletion of MTAP, CDKN2A and CDKN2B is found
+in 0.54 of the runs (0.72), and the gain of chromosome 7 in 0.01 (0.34).
+Three samples of each run gain EGFR (its amplification, with or without
+EGFRvIII, and the gain of chromosome 7). When the three are called, the
+filter `recurrent` removes them: 6 % of the EGFR amplifications outside the
+noisy samples at this noise, 34 % at half noise (D§13).
+
+The full pipeline takes about 1.7 s for a simulated run of 48 samples and
+599 targets, without the limits of detection (2.3 s with commit 17a67be).
+With commit 17a67be, a run of 48 samples × 20,000 targets took about 380 s:
+about 250 s up to the calls, most of it in the segmentation of whole
+chromosomes, and about 120 s for the limits of detection of the 960,000
+exons. Segmenting genes is 30 times faster on such a panel (D§9); the run
+is to be timed again. **[to do]**
 
 ## 13. Validation
 
@@ -1372,7 +1432,8 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
 | Distance classes | 0, 200, 1000, 10⁴, 10⁵ bp | 8.2 |
 | Minimum pairs per class; members per pair | 20; 5 | 8.2 |
 | *z* clipping; *ρ* range | ±4; [0, 0.98] | 8.2 |
-| Block gap | 100 kb | 8.1 |
+| Block gap (targets without a gene name) | 100 kb | 8.1 |
+| Minimum coverage of a chromosome arm (`--genome`) | 0.5 | 9.11 |
 | σ<sub>*t*</sub> floor | *s*<sub>*t*</sub>/2 | 8.3 |
 | τ² grid | 10⁻⁶ to 1, step 0.25 in log, splines at 0.01 | 8.3 |
 | Blocks entering the prior | ≥ 5 targets; at least 3 blocks | 8.3 |
@@ -1395,8 +1456,8 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
     (*d*<sub>0</sub> up to 94 at τ = 0.15), and the noise within genes gets
     too many degrees of freedom.
   - The penalty of the segmentation takes the estimates of the model as
-    exact; the members' breakpoints exceed α/3 by 5 to 10 times, and the
-    tests of the levels keep most of them from being calls.
+    exact; the members' breakpoints within genes exceed α/3 by 4.5 to 10
+    times, and the tests of the levels keep most of them from being calls.
   - Outside the PoN, the Isolation Forest leaves out the samples where
     chance made offsets large, and the offset variances are fitted on the
     others: in runs of 48, these samples get calls twice as often as the
@@ -1405,7 +1466,7 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
   between neighbours (the MAPD) and is blind to slow, correlated variation
   (section 3.2). τ<sub>*b*</sub> is fitted on the PoN and shared by every
   sample. A sample with more correlated noise than the PoN, such as an FFPE
-  sample, has under-estimated standard errors for its segments. In
+  sample, has under-estimated standard errors for its units. In
   low-coverage whole genomes, prolonged formalin fixation creates short
   artefactual CNVs that none of the five tools benchmarked by Wang *et al.*
   (2025) could correct.
@@ -1438,11 +1499,16 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
     amplified in 30 % of glioblastomas (Lee *et al.* 2019).
   - Neoplastic cell content and coverage also set the accuracy of CNV
     detection in FFPE tumours (Goris *et al.* 2026).
-- **Focal changes inside a longer segment.** The segments are tested, not
-  the genes. A short change that the segmentation does not cut out is
-  diluted in its segment: in the simulated tumour panel, CDKN2A deleted on
-  both copies at a purity above 0.54 was missed in 6 runs of 31, with gene
-  levels at *t* = −3.3 to −6.2 (D§13).
+- **Changes of several genes.** Genes are tested one by one: a change of
+  several genes, too weak in each to be called, is pooled only by the test
+  of its chromosome arm, when the panel covers it. In the simulated tumour
+  panel, which covers no arm, the gain of chromosome 7 was found in 1 % of
+  the runs, against 34 % when whole chromosomes were segmented (D§13).
+- **Degrees of freedom of small genes.** The variance of a gene's offset
+  in a contrast is estimated on the PoN members, and its uncertainty sets
+  the degrees of freedom of the test when the sample's own noise is low: a
+  CDKN2A deletion at *t* = −7.2 had 4.2 degrees of freedom and was not
+  called (D§13).
 - **GC.** The GC content of the target is a proxy for that of the fragment.
   The rolling median of the GC trend follows a large change that makes up a
   good part of a range of GC: in the simulated tumour panel, the correction
@@ -1481,14 +1547,10 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
    degrees of freedom (D§10).
 6. Check the DOI of Jackson *et al.* (2005): the one recorded here could not
    be verified from this environment.
-7. Segmentation within genes (decided): the levels of the genes, which are
-   fixed before the data are seen (Jewell *et al.* 2022), are tested,
-   breakpoints are searched within genes, single targets keep their tests,
-   and arms of chromosomes are a fourth unit. As a diagnostic in the
-   simulated tumour panel, gene tests with Bonferroni over 30 genes at α/4
-   would find CDKN2A in 55 % of the runs instead of 34 %, MET in 78 %
-   instead of 60 % and ERBB2 in 56 % instead of 38 %, for 0.008 false gene
-   calls per sample (D§13).
+7. Segmentation within genes: done (sections 8 and 9). Open: a test that
+   pools the levels of the genes of a chromosome when the panel covers no
+   arm, and a prior on the variance of the offsets in a contrast, which
+   would give the tests of small genes more degrees of freedom.
 8. Somatic profile: flag the deletions whose level is below log2(1 − *p*),
    which the tumour cells alone cannot give (a germline deletion, or a
    purity under-estimated); decide whether `recurrent` stays a filter.

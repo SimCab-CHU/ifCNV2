@@ -89,9 +89,11 @@ def header(
         '##INFO=<ID=SE,Number=1,Type=Float,Description="Standard error of LOG2">',
         '##INFO=<ID=TARGETS,Number=1,Type=Integer,Description="Number of targets">',
         '##INFO=<ID=GENES,Number=.,Type=String,Description="Genes (regions of the target names)">',
+        '##INFO=<ID=ARM,Number=.,Type=String,Description="Chromosome arms of the call">',
         '##INFO=<ID=EXONS,Number=.,Type=String,Description="First and last exons, per gene">',
-        '##INFO=<ID=SOURCE,Number=1,Type=String,Description="Test that made the call: '
-        'segment (level of a segment) or target (single target)">',
+        '##INFO=<ID=SOURCE,Number=1,Type=String,Description="Test that made the call: gene '
+        "(level of whole genes), segment (level of pieces of genes, between breakpoints), "
+        'arm (level of a chromosome arm) or target (single target)">',
         '##INFO=<ID=CLASS,Number=1,Type=String,Description="Copy-number class">',
         '##INFO=<ID=FLAGS,Number=.,Type=String,Description="Flags of the call">',
     ]
@@ -160,10 +162,11 @@ def records(
             f"LOG2={_number(call['log2_ratio'], 4)}",
             f"SE={_number(call['se'], 4)}",
             f"TARGETS={int(call['targets'])}",
-            f"GENES={call['genes']}",
         ]
-        if isinstance(call["exons"], str) and call["exons"]:
-            info.append(f"EXONS={call['exons']}")
+        for key, column in (("GENES", "genes"), ("ARM", "arm"), ("EXONS", "exons")):
+            value = call.get(column)
+            if isinstance(value, str) and value:
+                info.append(f"{key}={value}")
         info += [f"SOURCE={call['source']}", f"CLASS={call['class']}"]
         if flags:
             info.append(f"FLAGS={','.join(flags)}")

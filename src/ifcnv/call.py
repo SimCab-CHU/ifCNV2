@@ -1,23 +1,32 @@
-"""Calls: which segments and single targets of a sample are copy-number changes.
+"""Calls: which genes, pieces of genes, chromosome arms and single targets of a
+sample are copy-number changes.
 
-The error rate ``alpha`` of each sample is split in three equal parts
-(Bonferroni): the breakpoints of the segmentation (``ifcnv.segment``), the
-levels of segments and single targets. In a sample without CNV, the
-segmentation finds no breakpoint with probability 1 - alpha / 3; its segments
-are then whole chromosomes, fixed in advance, and each test below makes a false
-call with probability alpha / 3 at most.
+The error rate ``alpha`` of each sample is split in equal parts (Bonferroni):
+the breakpoints of the segmentation within genes (``ifcnv.segment``), the
+levels of units, those of single targets and, when the panel covers chromosome
+arms, those of arms (:func:`alpha_parts`: F = 3 or 4). In a sample without CNV,
+the segmentation finds no breakpoint with probability 1 - alpha / F; its units
+are then its genes, fixed in advance, and each family of tests below makes a
+false call with probability alpha / F at most.
 
-- Levels. Each segment is compared with the baseline of its sample: the
-  generalised least squares level of its neutral autosomal targets, those
-  outside significant segments, found by iteration. (The median-of-ratios
-  normalisation centres a sample on its median target, which large CNVs
-  move.) The variance of the difference is the noise of the model plus the
-  variance of the gene offsets, measured on the same contrast in the PoN
-  members: it then carries the correlation between gene offsets that the
-  normalisation creates, which the offset model ignores. The difference is
-  tested with Student's t and Bonferroni over the segments of the sample; its
-  degrees of freedom (Satterthwaite) combine those of the offset variance and
-  those of the noise variance, estimated from the PoN members (section 8).
+- Units. The units of a sample are the segments of its segmentation: whole
+  genes, or pieces of the genes with a breakpoint. Each unit is compared with
+  the baseline of its sample: the generalised least squares level of its
+  neutral autosomal units, those neither significant nor on a significant arm,
+  found by iteration. (The median-of-ratios normalisation centres a sample on
+  its median target, which large CNVs move.) The variance of the difference is
+  the noise of the model plus the variance of the gene offsets, measured on the
+  same contrast in the PoN members: it then carries the correlation between
+  gene offsets that the normalisation creates, which the offset model ignores.
+  The difference is tested with Student's t and Bonferroni over the units of
+  the sample; its degrees of freedom (Satterthwaite) combine those of the
+  offset variance and those of the noise variance, estimated from the PoN
+  members (section 8).
+- Arms. The level of a covered arm (``ifcnv.arms``) is that of its units that
+  are not significant, when they come from two genes or more, against the
+  baseline without the arm; Bonferroni runs over the arms tested in the
+  sample. An arm gathers the evidence of genes too weakly changed to be called
+  one by one; focal changes, significant on their own, stay out of its level.
 - Single targets. Within a run of neutral targets of one block, each target is
   compared with the others: the generalised least squares estimate of a shift
   of that target alone, in which the offset of the block cancels, tested
@@ -27,8 +36,9 @@ call with probability alpha / 3 at most.
 A significant change is called when it is not neutral: an integer copy number
 other than the normal one (germline profile), or a class other than neutral,
 from log2 thresholds after an optional purity correction (somatic profile, as
-CNVkit's ``call``). Adjacent calls in the same state are merged. The rationale
-is in ``docs/design.md``, section 10.
+CNVkit's ``call``). Adjacent units in the same state are merged, as are the two
+arms of a chromosome; the calls of genes stay beside the call of their arm. The
+rationale is in ``docs/design.md``, section 10.
 """
 
 from __future__ import annotations
@@ -45,6 +55,7 @@ import pandas as pd
 from scipy import optimize, stats
 
 from ifcnv._textio import open_text
+from ifcnv.arms import ARM_COLUMNS, Arms, target_arms
 from ifcnv.config import ALPHA_PARTS, CallConfig, TargetConfig
 from ifcnv.errors import InputError
 from ifcnv.noise import NoiseModel
@@ -76,6 +87,7 @@ CALL_COLUMNS = (
     "last_target",
     "targets",
     "genes",
+    "arm",
     "exons",
     "annotation",
     "source",
@@ -138,6 +150,27 @@ GENE_COLUMNS = (
     "flags",
 )
 
+#: Columns of the table of arms: the test of each covered arm in each sample,
+#: on its ``targets`` in ``blocks`` genes (its units that are not significant).
+ARM_TEST_COLUMNS = (
+    "sample",
+    "arm",
+    "chrom",
+    "start",
+    "end",
+    "coverage",
+    "units",
+    "significant_units",
+    "targets",
+    "blocks",
+    "log2_ratio",
+    "se",
+    "t",
+    "df",
+    "p_adjusted",
+    "significant",
+)
+
 Ranges = list[tuple[int, int]]
 
 
@@ -156,19 +189,26 @@ def merge_ranges(ranges: Sequence[tuple[int, int]]) -> Ranges:
 
 
 def subtract_ranges(ranges: Ranges, removed: Sequence[tuple[int, int]]) -> Ranges:
-    """The rows of ``ranges`` (sorted, disjoint) outside ``removed``."""
-    result = list(ranges)
-    for first, last in removed:
-        kept: Ranges = []
-        for a, b in result:
-            if b < first or a > last:
-                kept.append((a, b))
-                continue
-            if a < first:
-                kept.append((a, first - 1))
-            if b > last:
-                kept.append((last + 1, b))
-        result = kept
+    """The rows of ``ranges`` (sorted, disjoint) outside ``removed``, in one
+    pass over both."""
+    cuts = merge_ranges(removed)
+    if not cuts:
+        return [(int(a), int(b)) for a, b in ranges]
+    result: Ranges = []
+    k = 0
+    for a, b in ranges:
+        a, b = int(a), int(b)
+        while k < len(cuts) and cuts[k][1] < a:
+            k += 1
+        start = a
+        j = k
+        while j < len(cuts) and cuts[j][0] <= b:
+            if cuts[j][0] > start:
+                result.append((start, cuts[j][0] - 1))
+            start = max(start, cuts[j][1] + 1)
+            j += 1
+        if start <= b:
+            result.append((start, b))
     return result
 
 
@@ -1141,16 +1181,20 @@ class CallResult:
             the level of each segment against the baseline of its sample,
             its standard error, t, degrees of freedom, PoN members that gave
             the variance of the offsets, the p-value adjusted by Bonferroni
-            (over the segments of the sample, x 3) and whether it is
-            significant.
+            (over the segments of the sample, x the parts of alpha) and
+            whether it is significant.
         samples: One row per sample, with the columns of ``SAMPLE_COLUMNS``.
         genes: One row per sample and gene (region of the target names): the
             level of the gene against the baseline, without a correction for
             multiple tests.
+        arms: One row per sample and covered arm, with the columns of
+            ``ARM_TEST_COLUMNS``: the test of its level (empty when it was not
+            tested in that sample).
         bounds: Positions, in the target table, of the first and last targets
             of each call (one row per row of ``calls``).
         baselines: Targets of the baseline of each sample (its neutral
             autosomal targets), as ranges of positions in the target table.
+        alpha_parts: Parts of alpha (Bonferroni): 3, or 4 with arms.
     """
 
     calls: pd.DataFrame
@@ -1159,55 +1203,154 @@ class CallResult:
     genes: pd.DataFrame
     bounds: np.ndarray
     baselines: Mapping[str, Ranges] = field(default_factory=dict)
+    arms: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=ARM_TEST_COLUMNS))
+    alpha_parts: int = ALPHA_PARTS
+
+
+def run_arms(targets: pd.DataFrame, config: CallConfig, blocks: np.ndarray) -> Arms | None:
+    """The chromosome arms of a run (``ifcnv.arms``), or None without a genome
+    build."""
+    if config.genome is None:
+        return None
+    return target_arms(targets, config.genome, blocks, config.min_arm_coverage)
+
+
+def alpha_parts(arms: Arms | None) -> int:
+    """Parts of alpha (Bonferroni): the breakpoints within genes, the levels
+    of genes and segments, single targets, and the levels of arms when the
+    panel covers at least one."""
+    covered = arms is not None and bool(arms.table["covered"].any())
+    return ALPHA_PARTS + int(covered)
+
+
+def _p_values(level: np.ndarray, se: np.ndarray, df: np.ndarray) -> np.ndarray:
+    """Two-sided p-values of level / se against Student's t with ``df``
+    degrees of freedom (normal from ``MAX_DF``), as :attr:`Contrast.p`."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(se > 0, np.abs(level / se), np.nan)
+    df = np.asarray(df, dtype=float)
+    p = np.where(df >= MAX_DF, 2 * stats.norm.sf(t), 2 * stats.t.sf(t, np.clip(df, 1.0, MAX_DF)))
+    return np.where(np.isfinite(t), p, np.nan)
+
+
+def _unit_contrasts(
+    contraster: Contraster, column: int, first: np.ndarray, last: np.ndarray, baseline: Ranges
+) -> UnitContrasts:
+    """:meth:`Contraster.unit_contrasts`, or one contrast at a time when a
+    block of the baseline has a missing value."""
+    tests = contraster.unit_contrasts(column, first, last, baseline)
+    if tests is not None:
+        return tests
+    contrasts = [
+        contraster.contrast(column, [(int(a), int(b))], subtract_ranges(baseline, [(a, b)]))
+        for a, b in zip(first, last, strict=True)
+    ]
+    return UnitContrasts(
+        level=np.array([c.level for c in contrasts]),
+        se=np.array([c.se for c in contrasts]),
+        df=np.array([c.df for c in contrasts]),
+        members=np.array([c.members for c in contrasts], dtype=int),
+        uncentred=np.array([c.uncentred for c in contrasts], dtype=bool),
+    )
+
+
+class _LevelTests(NamedTuple):
+    """The tests of a sample once its baseline is set (:func:`_test_levels`)."""
+
+    neutral: Ranges
+    units: UnitContrasts
+    p_units: np.ndarray
+    arms: list[Contrast | None]
+    arm_members: list[Ranges]
+    p_arms: np.ndarray
+    iterations: int
+    converged: bool
 
 
 def _test_levels(
     contraster: Contraster,
     column: int,
-    bounds: list[tuple[int, int]],
+    first: np.ndarray,
+    last: np.ndarray,
     autosomal: np.ndarray,
+    unit_arm: np.ndarray,
+    arm_bounds: Sequence[tuple[int, int]],
     initial: np.ndarray,
     config: CallConfig,
-) -> tuple[Ranges, list[Contrast], np.ndarray, int, bool]:
-    """Test every segment of a sample against its baseline, re-estimating the
-    baseline without the significant segments until they no longer change.
-    The first baseline leaves out the segments in ``initial``, unless no
-    autosomal segment would be left."""
-    k = len(bounds)
+    parts: int,
+) -> _LevelTests:
+    """Test every unit (gene or segment) and covered arm of a sample against
+    its baseline, re-estimating the baseline without the significant ones
+    until they no longer change.
+
+    The baseline is made of the autosomal units that are neither significant
+    nor in a significant arm. An arm is tested on its units that are not
+    significant, when they come from at least two blocks. The first baseline
+    leaves out the units in ``initial``, unless no autosomal unit would be
+    left.
+    """
+    k = len(first)
+    unit_block = contraster.sums.block[first]
     significant = np.asarray(initial, dtype=bool).copy()
     if not (autosomal & ~significant).any():
         significant[:] = False
+    arm_significant = np.zeros(len(arm_bounds), dtype=bool)
+
+    def in_arms(selected: np.ndarray) -> np.ndarray:
+        if not len(selected):
+            return np.zeros(k, dtype=bool)
+        return (unit_arm >= 0) & selected[np.maximum(unit_arm, 0)]
+
     converged = False
     iterations = 0
-    neutral: Ranges = []
-    tests: list[Contrast] = []
-    p_adjusted = np.ones(k)
-    while iterations < config.max_iterations:
+    while True:
         iterations += 1
-        neutral = merge_ranges([bounds[i] for i in range(k) if autosomal[i] and not significant[i]])
-        tests = [
-            contraster.contrast(column, [bounds[i]], subtract_ranges(neutral, [bounds[i]]))
-            for i in range(k)
-        ]
-        p = np.array([test.p for test in tests])
-        p_adjusted = np.minimum(1.0, ALPHA_PARTS * k * np.nan_to_num(p, nan=1.0))
-        new = p_adjusted < config.alpha
-        if (new == significant).all():
+        kept = autosomal & ~significant & ~in_arms(arm_significant)
+        neutral = merge_ranges([(int(first[i]), int(last[i])) for i in np.flatnonzero(kept)])
+        units = _unit_contrasts(contraster, column, first, last, neutral)
+        p = _p_values(units.level, units.se, units.df)
+        p_units = np.minimum(1.0, parts * k * np.nan_to_num(p, nan=1.0))
+        arms: list[Contrast | None] = []
+        arm_members: list[Ranges] = []
+        for a, bounds in enumerate(arm_bounds):
+            members = np.flatnonzero((unit_arm == a) & ~significant)
+            if len(np.unique(unit_block[members])) < 2:
+                arms.append(None)
+                arm_members.append([])
+                continue
+            ranges = [(int(first[i]), int(last[i])) for i in members]
+            arms.append(contraster.contrast(column, ranges, subtract_ranges(neutral, [bounds])))
+            arm_members.append(ranges)
+        tested = np.array([test is not None for test in arms], dtype=bool)
+        p_arm = np.array([math.nan if test is None else test.p for test in arms], dtype=float)
+        p_arms = np.where(
+            tested,
+            np.minimum(1.0, parts * int(tested.sum()) * np.nan_to_num(p_arm, nan=1.0)),
+            np.nan,
+        )
+        new = p_units < config.alpha
+        new_arms = np.nan_to_num(p_arms, nan=1.0) < config.alpha
+        if (new == significant).all() and (new_arms == arm_significant).all():
             converged = True
             break
-        if not (autosomal & ~new).any():
+        if iterations >= config.max_iterations:
             break
-        significant = new
-    return neutral, tests, p_adjusted, iterations, converged
+        if not (autosomal & ~new & ~in_arms(new_arms)).any():
+            break
+        significant, arm_significant = new, new_arms
+    return _LevelTests(neutral, units, p_units, arms, arm_members, p_arms, iterations, converged)
 
 
 def _region_ranges(targets: pd.DataFrame) -> list[tuple[str, str, Ranges]]:
-    """Genes (region, chromosome) and the ranges of their targets."""
-    keys = pd.MultiIndex.from_arrays([targets["region"], targets["chrom"]])
+    """Genes (region, chromosome) and the ranges of their targets; targets
+    without a gene are left out."""
+    keys = pd.MultiIndex.from_arrays([targets["region"].astype(str), targets["chrom"]])
     result = []
     for (region, chrom), positions in pd.Series(np.arange(len(targets)), index=keys).groupby(
         level=[0, 1], sort=False
     ):
+        if region == "":
+            continue
         mask = np.zeros(len(targets), dtype=bool)
         mask[positions.to_numpy()] = True
         result.append((str(region), str(chrom), mask_ranges(mask)))
@@ -1220,6 +1363,8 @@ def _join_exons(names: Sequence[str], regions: Sequence[str], config: TargetConf
         return ""
     by_gene: dict[str, list[str]] = {}
     for name, region in zip(names, regions, strict=True):
+        if region == "":
+            continue
         exon = exon_of(name, config)
         if exon is not None:
             by_gene.setdefault(region, []).append(exon)
@@ -1249,7 +1394,7 @@ def call_run(
         pon: The panel of normals.
         noise: The noise model.
         segmentation: The segments, from :func:`ifcnv.segment.segment_run`
-            with alpha / 3.
+            with alpha / :func:`alpha_parts` (``CallConfig.segment_config``).
         config: Parameters of the calls.
         target_config: How target names give exons.
         purity: Somatic profile: purity of samples (1 for those missing).
@@ -1265,6 +1410,36 @@ def call_run(
     if unknown:
         log.warning("Purity given for samples not in the run: %s", ", ".join(unknown))
 
+    arms = run_arms(targets, config, segmentation.blocks)
+    parts = alpha_parts(arms)
+    if not math.isclose(segmentation.alpha, config.alpha / parts, rel_tol=1e-9):
+        log.warning(
+            "The breakpoints were calibrated at alpha = %g, not alpha / %d = %g: the error "
+            "rate of a sample is not %g",
+            segmentation.alpha,
+            parts,
+            config.alpha / parts,
+            config.alpha,
+        )
+    covered = (
+        arms.table[arms.table["covered"]].reset_index(drop=True)
+        if arms is not None
+        else pd.DataFrame(columns=list(ARM_COLUMNS))
+    )
+    arm_bounds = [(int(a), int(b)) for a, b in zip(covered["first"], covered["last"], strict=True)]
+    if arms is not None:
+        log.info(
+            "Chromosome arms (%s): %d of %d with targets covered (%s)",
+            config.genome,
+            len(covered),
+            len(arms.table),
+            ", ".join(covered["arm"]) if len(covered) else "none",
+        )
+    # Arm of each target, as a row of ``covered`` (-1: none, or not covered).
+    target_arm = np.full(len(targets), -1, dtype=np.intp)
+    for a, (arm_first, arm_last) in enumerate(arm_bounds):
+        target_arm[arm_first : arm_last + 1] = a
+
     sums, contraster, sd_df = run_model(ratio, pon, noise, segmentation, config)
     in_pon = pon.samples.loc[samples, "in_pon"].to_numpy(dtype=bool)
     factors = noise.factors.reindex(samples).to_numpy(dtype=float)
@@ -1272,11 +1447,15 @@ def call_run(
     chrom = targets["chrom"].to_numpy()
     starts = targets["start"].to_numpy()
     ends = targets["end"].to_numpy()
+    regions = targets["region"].astype(str).to_numpy()
     sex = np.array([is_sex_chromosome(c) for c in chrom], dtype=bool)
     autosomal_targets = autosomal_mask(targets)
     hypervariable = np.zeros(len(targets), dtype=bool)
     flagged = noise.targets.loc[noise.targets["hypervariable"].astype(bool), "target"]
     hypervariable[flagged.to_numpy(dtype=np.intp)] = True
+    blocks = segmentation.blocks
+    block_first = sums.block_first[sums.block]
+    block_last = sums.block_last[sums.block]
 
     segments = segmentation.segments
     sample_of_segment = segments["sample"].to_numpy()
@@ -1297,18 +1476,19 @@ def call_run(
     call_rows: list[dict] = []
     sample_rows: list[dict] = []
     gene_rows: list[dict] = []
+    arm_rows: list[dict] = []
     baselines: dict[str, Ranges] = {}
     alpha = config.alpha
     genes = _region_ranges(targets)
     for column, name in enumerate(samples):
         rows = np.flatnonzero(sample_of_segment == name)
-        bounds = [tuple(int(v) for v in pair) for pair in segmentation.bounds[rows]]
+        bounds = segmentation.bounds[rows]
         sample_flags = []
         if factors[column] > config.max_noise_factor:
             sample_flags.append("noisy")
         if in_pon[column]:
             sample_flags.append("pon_member")
-        if not bounds:
+        if not len(rows):
             sample_rows.append(
                 {
                     "sample": name,
@@ -1328,24 +1508,34 @@ def call_run(
                 }
             )
             continue
-        autosomal = np.array([bool(autosomal_targets[first]) for first, _ in bounds])
-        # First baseline: without the segments significant against 0, the
-        # centre of the median-of-ratios normalisation (robust to a minority of
+        first, last = bounds[:, 0], bounds[:, 1]
+        autosomal = autosomal_targets[first]
+        # First baseline: without the units significant against 0, the centre
+        # of the median-of-ratios normalisation (robust to a minority of
         # changed targets).
         t0 = segments["t"].to_numpy(dtype=float)[rows]
         p0 = 2 * stats.norm.sf(np.abs(np.nan_to_num(t0, nan=0.0)))
-        initial = ALPHA_PARTS * len(bounds) * p0 < alpha
-        neutral, tests, p_adjusted, iterations, converged = _test_levels(
-            contraster, column, bounds, autosomal, initial, config
+        initial = parts * len(rows) * p0 < alpha
+        tests = _test_levels(
+            contraster,
+            column,
+            first,
+            last,
+            autosomal,
+            target_arm[first],
+            arm_bounds,
+            initial,
+            config,
+            parts,
         )
-        significant = p_adjusted < alpha
+        neutral = tests.neutral
+        units = tests.units
+        significant = tests.p_units < alpha
         baselines[name] = neutral
-        if not converged:
+        if not tests.converged:
             sample_flags.append("unstable")
-        autosomal_count = sum(
-            last - first + 1 for (first, last), a in zip(bounds, autosomal, strict=True) if a
-        )
-        neutral_count = sum(last - first + 1 for first, last in neutral)
+        autosomal_count = int(np.sum((last - first + 1)[autosomal]))
+        neutral_count = sum(b - a + 1 for a, b in neutral)
         neutral_share = neutral_count / autosomal_count if autosomal_count else math.nan
         if not neutral_share >= config.min_neutral_share:
             sample_flags.append("baseline")
@@ -1355,66 +1545,142 @@ def call_run(
             baseline = contraster.level(neutral_parts, column)
             baseline_level, baseline_se = baseline.level, math.sqrt(baseline.variance)
 
-        for i, test in enumerate(tests):
-            row = rows[i]
-            test_values["log2_recentred"][row] = test.level
-            test_values["se_recentred"][row] = test.se
-            test_values["t_recentred"][row] = test.t
-            test_values["df_recentred"][row] = test.df
-            test_values["offset_members"][row] = test.members
-            test_values["p_adjusted"][row] = p_adjusted[i]
-            test_values["significant"][row] = significant[i]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            test_values["log2_recentred"][rows] = units.level
+            test_values["se_recentred"][rows] = units.se
+            test_values["t_recentred"][rows] = units.level / units.se
+            test_values["df_recentred"][rows] = units.df
+        test_values["offset_members"][rows] = units.members
+        test_values["p_adjusted"][rows] = tests.p_units
+        test_values["significant"][rows] = significant
 
-        # Calls from segments: significant and not neutral; adjacent ones in the
-        # same state are merged.
+        # Calls from units (genes and segments of genes): significant and not
+        # neutral; adjacent ones in the same state are merged.
+        whole_gene = (
+            (first == block_first[first]) & (last == block_last[first]) & (regions[first] != "")
+        )
         events: list[dict] = []
-        for i, test in enumerate(tests):
-            if not significant[i]:
-                continue
-            first, last = bounds[i]
-            current = state(test.level, test.se, test.df, first, column)
+        for i in np.flatnonzero(significant):
+            current = state(
+                float(units.level[i]), float(units.se[i]), float(units.df[i]), int(first[i]), column
+            )
             if current.neutral:
                 continue
             copies = current.cn if config.profile == "germline" else 0.0
-            key = (chrom[first], current.label, copies, test.level < 0)
+            key = (chrom[first[i]], current.label, copies, units.level[i] < 0)
             if events and events[-1]["key"] == key and events[-1]["index"][-1] == i - 1:
-                events[-1]["index"].append(i)
+                events[-1]["index"].append(int(i))
             else:
-                events.append({"key": key, "index": [i]})
+                events.append({"key": key, "index": [int(i)]})
         for event in events:
             index = event["index"]
-            first, last = bounds[index[0]][0], bounds[index[-1]][1]
+            ranges = [(int(first[i]), int(last[i])) for i in index]
+            a, b = ranges[0][0], ranges[-1][1]
             if len(index) == 1:
-                test = tests[index[0]]
-            else:
-                test = contraster.contrast(
-                    column, [(first, last)], subtract_ranges(neutral, [(first, last)])
+                i = index[0]
+                test = Contrast(
+                    float(units.level[i]),
+                    float(units.se[i]),
+                    float(units.df[i]),
+                    int(units.members[i]),
+                    bool(units.uncentred[i]),
                 )
-            current = state(test.level, test.se, test.df, first, column)
+            else:
+                test = contraster.contrast(column, ranges, subtract_ranges(neutral, ranges))
+            current = state(test.level, test.se, test.df, a, column)
+            flags = list(sample_flags)
+            if test.uncentred:
+                flags.append("uncentred")
+            source = "gene" if whole_gene[index].all() else "segment"
+            call_rows.append(
+                _call_record(
+                    name,
+                    a,
+                    b,
+                    source,
+                    len(index),
+                    test.level,
+                    test.se,
+                    test.df,
+                    float(max(tests.p_units[i] for i in index)),
+                    current,
+                    flags,
+                )
+            )
+
+        # Calls from arms: significant and not neutral; the two arms of a
+        # chromosome in the same state are merged.
+        arm_events: list[dict] = []
+        for a, test in enumerate(tests.arms):
+            p_adjusted = tests.p_arms[a]
+            significant_arm = test is not None and p_adjusted < alpha
+            on_arm = target_arm[first] == a
+            members = tests.arm_members[a]
+            arm_rows.append(
+                {
+                    "sample": name,
+                    "arm": covered.loc[a, "arm"],
+                    "chrom": covered.loc[a, "chrom"],
+                    "start": int(starts[arm_bounds[a][0]]),
+                    "end": int(ends[arm_bounds[a][1]]),
+                    "coverage": float(covered.loc[a, "coverage"]),
+                    "units": int(on_arm.sum()),
+                    "significant_units": int((on_arm & significant).sum()),
+                    "targets": sum(last_row - first_row + 1 for first_row, last_row in members),
+                    "blocks": len({int(blocks[first_row]) for first_row, _ in members}),
+                    "log2_ratio": math.nan if test is None else test.level,
+                    "se": math.nan if test is None else test.se,
+                    "t": math.nan if test is None else test.t,
+                    "df": math.nan if test is None else test.df,
+                    "p_adjusted": p_adjusted,
+                    "significant": bool(significant_arm),
+                }
+            )
+            if not significant_arm:
+                continue
+            current = state(test.level, test.se, test.df, arm_bounds[a][0], column)
+            if current.neutral:
+                continue
+            copies = current.cn if config.profile == "germline" else 0.0
+            key = (covered.loc[a, "chrom"], current.label, copies, test.level < 0)
+            if arm_events and arm_events[-1]["key"] == key and arm_events[-1]["index"][-1] == a - 1:
+                arm_events[-1]["index"].append(a)
+            else:
+                arm_events.append({"key": key, "index": [a]})
+        for event in arm_events:
+            index = event["index"]
+            a, b = arm_bounds[index[0]][0], arm_bounds[index[-1]][1]
+            if len(index) == 1:
+                test = tests.arms[index[0]]
+            else:
+                ranges = [r for i in index for r in tests.arm_members[i]]
+                removed = [arm_bounds[i] for i in index]
+                test = contraster.contrast(column, ranges, subtract_ranges(neutral, removed))
+            current = state(test.level, test.se, test.df, a, column)
             flags = list(sample_flags)
             if test.uncentred:
                 flags.append("uncentred")
             call_rows.append(
                 _call_record(
                     name,
-                    first,
-                    last,
-                    "segment",
-                    len(index),
+                    a,
+                    b,
+                    "arm",
+                    sum(len(tests.arm_members[i]) for i in index),
                     test.level,
                     test.se,
                     test.df,
-                    float(max(p_adjusted[i] for i in index)),
+                    float(max(tests.p_arms[i] for i in index)),
                     current,
                     flags,
                 )
             )
 
         # Single targets: within runs of neutral targets of one block, outside
-        # significant segments.
-        quiet = merge_ranges([bounds[i] for i in range(len(bounds)) if not significant[i]])
-        a, b = sums.block_runs(quiet)
-        pieces = list(zip(a.tolist(), b.tolist(), strict=True))
+        # significant units.
+        quiet = merge_ranges([(int(first[i]), int(last[i])) for i in np.flatnonzero(~significant)])
+        run_first, run_last = sums.block_runs(quiet)
+        pieces = list(zip(run_first.tolist(), run_last.tolist(), strict=True))
         tested, delta, se = deletion_residuals(sums, column, pieces)
         n_tests = len(tested)
         if n_tests:
@@ -1423,7 +1689,7 @@ def call_run(
             # the tail.
             z = delta / se
             df_single = sd_df[tested, column]
-            p_single = np.minimum(1.0, ALPHA_PARTS * n_tests * 2 * stats.t.sf(np.abs(z), df_single))
+            p_single = np.minimum(1.0, parts * n_tests * 2 * stats.t.sf(np.abs(z), df_single))
             for k in np.flatnonzero(p_single < alpha):
                 row = int(tested[k])
                 df_row = float(df_single[k])
@@ -1446,34 +1712,9 @@ def call_run(
                     )
                 )
 
-        # Genes, against the final baseline.
-        for region, gene_chrom, ranges in genes:
-            covered = [
-                (first, last)
-                for first, last in ranges
-                if not sums.bad[first : last + 1, column].any()
-            ]
-            if not covered:
-                continue
-            test = contraster.contrast(column, covered, subtract_ranges(neutral, covered))
-            first = covered[0][0]
-            current = state(test.level, test.se, test.df, first, column)
-            gene_rows.append(
-                {
-                    "sample": name,
-                    "gene": region,
-                    "chrom": gene_chrom,
-                    "start": int(starts[covered[0][0]]),
-                    "end": int(ends[covered[-1][1]]),
-                    "targets": sum(last - first + 1 for first, last in covered),
-                    "log2_ratio": test.level,
-                    "se": test.se,
-                    "t": test.t,
-                    "df": test.df,
-                    "copy_number": current.copy_number,
-                    "flags": "uncentred" if test.uncentred else "",
-                }
-            )
+        gene_rows += _gene_levels(
+            contraster, sums, column, name, genes, neutral, starts, ends, state
+        )
 
         sample_rows.append(
             {
@@ -1481,10 +1722,10 @@ def call_run(
                 "in_pon": bool(in_pon[column]),
                 "noise_factor": factors[column],
                 "purity": purity.get(name, math.nan),
-                "segments": len(bounds),
+                "segments": len(rows),
                 "significant": int(significant.sum()),
-                "iterations": iterations,
-                "converged": converged,
+                "iterations": tests.iterations,
+                "converged": tests.converged,
                 "baseline": baseline_level,
                 "baseline_se": baseline_se,
                 "neutral_share": neutral_share,
@@ -1497,14 +1738,15 @@ def call_run(
     calls = pd.DataFrame(call_rows)
     if calls.empty:
         calls = pd.DataFrame(columns=list(CALL_COLUMNS))
-        bounds = np.empty((0, 2), dtype=np.intp)
+        call_bounds = np.empty((0, 2), dtype=np.intp)
     else:
-        _annotate(calls, targets, target_config, hypervariable, annotation)
+        arm_label = np.full(len(targets), "", dtype=object) if arms is None else arms.label
+        _annotate(calls, targets, target_config, hypervariable, annotation, arm_label)
         _flag_recurrent(calls, config.recurrent_samples)
         calls = calls.sort_values(["sample", "first", "source"], kind="stable").reset_index(
             drop=True
         )
-        bounds = calls[["first", "last"]].to_numpy(dtype=np.intp)
+        call_bounds = calls[["first", "last"]].to_numpy(dtype=np.intp)
         calls = calls[list(CALL_COLUMNS)]
     sample_table = pd.DataFrame(sample_rows).set_index("sample")
     counts = calls["sample"].value_counts() if len(calls) else pd.Series(dtype=int)
@@ -1512,12 +1754,15 @@ def call_run(
     sample_table = sample_table[list(SAMPLE_COLUMNS)]
     segment_table = segments.assign(**test_values)
     gene_table = pd.DataFrame(gene_rows, columns=list(GENE_COLUMNS))
+    arm_table = pd.DataFrame(arm_rows, columns=list(ARM_TEST_COLUMNS))
     log.info(
-        "Calls: %d in %d of %d samples (%d from single targets); PoN members with a call: %d",
+        "Calls: %d in %d of %d samples (%d from single targets, %d from arms); PoN members "
+        "with a call: %d",
         len(calls),
         int((sample_table["calls"] > 0).sum()),
         len(sample_table),
         int((calls["source"] == "target").sum()) if len(calls) else 0,
+        int((calls["source"] == "arm").sum()) if len(calls) else 0,
         int(((sample_table["calls"] > 0) & sample_table["in_pon"]).sum()),
     )
     return CallResult(
@@ -1525,9 +1770,74 @@ def call_run(
         segments=segment_table,
         samples=sample_table,
         genes=gene_table,
-        bounds=bounds,
+        bounds=call_bounds,
         baselines=baselines,
+        arms=arm_table,
+        alpha_parts=parts,
     )
+
+
+def _gene_levels(
+    contraster: Contraster,
+    sums: RunSums,
+    column: int,
+    name: str,
+    genes: list[tuple[str, str, Ranges]],
+    neutral: Ranges,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    state,
+) -> list[dict]:
+    """The level of every gene of one sample against its final baseline: the
+    genes that are one block without a missing value at once, the others one
+    at a time."""
+    covered_genes = []
+    for region, gene_chrom, ranges in genes:
+        covered = [(a, b) for a, b in ranges if not sums.bad[a : b + 1, column].any()]
+        if covered:
+            covered_genes.append((region, gene_chrom, covered))
+    single = [
+        g
+        for g, (_, _, covered) in enumerate(covered_genes)
+        if len(covered) == 1 and sums.block[covered[0][0]] == sums.block[covered[0][1]]
+    ]
+    levels: dict[int, Contrast] = {}
+    if single:
+        first = np.array([covered_genes[g][2][0][0] for g in single], dtype=np.intp)
+        last = np.array([covered_genes[g][2][0][1] for g in single], dtype=np.intp)
+        tests = _unit_contrasts(contraster, column, first, last, neutral)
+        for k, g in enumerate(single):
+            levels[g] = Contrast(
+                float(tests.level[k]),
+                float(tests.se[k]),
+                float(tests.df[k]),
+                int(tests.members[k]),
+                bool(tests.uncentred[k]),
+            )
+    rows = []
+    for g, (region, gene_chrom, covered) in enumerate(covered_genes):
+        test = levels.get(g)
+        if test is None:
+            test = contraster.contrast(column, covered, subtract_ranges(neutral, covered))
+        first = covered[0][0]
+        current = state(test.level, test.se, test.df, first, column)
+        rows.append(
+            {
+                "sample": name,
+                "gene": region,
+                "chrom": gene_chrom,
+                "start": int(starts[first]),
+                "end": int(ends[covered[-1][1]]),
+                "targets": sum(b - a + 1 for a, b in covered),
+                "log2_ratio": test.level,
+                "se": test.se,
+                "t": test.t,
+                "df": test.df,
+                "copy_number": current.copy_number,
+                "flags": "uncentred" if test.uncentred else "",
+            }
+        )
+    return rows
 
 
 def _call_record(
@@ -1573,9 +1883,10 @@ def _annotate(
     target_config: TargetConfig,
     hypervariable: np.ndarray,
     annotation: pd.DataFrame | None,
+    arm_label: np.ndarray,
 ) -> None:
-    """Add the coordinates, genes, exons and annotation of each call, and the
-    ``hypervariable`` and ``single_target`` flags."""
+    """Add the coordinates, genes, arms, exons and annotation of each call, and
+    the ``hypervariable`` and ``single_target`` flags."""
     chrom = targets["chrom"].to_numpy()
     names = targets["name"].astype(str).to_numpy()
     regions = targets["region"].astype(str).to_numpy()
@@ -1587,13 +1898,24 @@ def _annotate(
     calls["first_target"] = names[first]
     calls["last_target"] = names[last]
     calls["targets"] = last - first + 1
-    genes, exons, features, flags = [], [], [], []
-    for a, b, call_flags, c, s, e in zip(
-        first, last, calls["flags"], calls["chrom"], calls["start"], calls["end"], strict=True
+    genes, arms, exons, features, flags = [], [], [], [], []
+    for a, b, source, call_flags, c, s, e in zip(
+        first,
+        last,
+        calls["source"],
+        calls["flags"],
+        calls["chrom"],
+        calls["start"],
+        calls["end"],
+        strict=True,
     ):
         span = slice(a, b + 1)
-        genes.append(",".join(dict.fromkeys(regions[span])))
-        exons.append(_join_exons(names[span], regions[span], target_config))
+        genes.append(",".join(g for g in dict.fromkeys(regions[span]) if g))
+        arms.append(",".join(arm for arm in dict.fromkeys(arm_label[span]) if arm))
+        # The call of an arm covers whole genes: no exons.
+        exons.append(
+            "" if source == "arm" else _join_exons(names[span], regions[span], target_config)
+        )
         features.append("" if annotation is None else overlapping_names(annotation, c, s, e))
         extra = []
         if b == a:
@@ -1602,6 +1924,7 @@ def _annotate(
             extra.append("hypervariable")
         flags.append([*call_flags, *extra])
     calls["genes"] = genes
+    calls["arm"] = arms
     calls["exons"] = exons
     calls["annotation"] = features
     calls["flags"] = flags

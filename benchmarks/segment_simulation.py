@@ -2,7 +2,8 @@
 
 Simulated amplicon panels: 10 chromosomes carrying 15 genes (two genes, 1 Mb
 apart, on odd chromosomes), 8 to 20 exons per gene, 3 kb apart, and 1 to 4
-overlapping amplicons of 150 bp per exon, 100 bp apart. Counts are Poisson,
+overlapping amplicons of 150 bp per exon, 100 bp apart; target names give
+their gene (``G03_T0042``), so that each gene is a block. Counts are Poisson,
 with target efficiencies log-normal around 400 reads, sample depths from 0.5
 to 2, and extra-Poisson noise of standard deviation 0.12 x LogNormal(0, 0.3)
 (log2) that follows a Gauss-Markov chain along each gene:
@@ -30,19 +31,19 @@ Every run goes through ``normalize`` (no GC correction), ``select_pon``,
                   the PoN (``selection_correction``)
     pair 0.01     the default with alpha = 0.01
 
-Part 1 checks the calibration of the penalty itself: on profiles simulated
-from the fitted model (within-block noise, correlations and gene offsets of
-the run; not from the counts), the fraction that get at least one breakpoint
-with the penalty of the run, against alpha.
+The segmentation runs within each gene. Part 1 checks the calibration of the
+penalty itself: on profiles simulated from the fitted model (within-gene
+noise and correlations of the run; not from the counts), the fraction that
+get at least one breakpoint in some gene with the penalty of the run, against
+alpha.
 
 Part 2 gives, for samples without CNV, the fraction with at least one
-breakpoint, the standard deviation of t over the segments that span a
-whole one-gene chromosome (1 if t is calibrated; ``pair, no offset`` is the
-default without the gene offset in the standard error) and, for the default,
-over the segments that span a whole two-gene chromosome (``pair, two
-genes``), and the number of breakpoints at a boundary between two genes and
-inside genes. Part 2d compares the offset standard deviation of each gene in
-the PoN members with the true tau_g: the mean and the standard deviation,
+breakpoint, the standard deviation of t over the segments that span a whole
+gene (1 if t is calibrated; ``pair, no offset`` is the default without the
+gene offset in the standard error), and where the breakpoints fall in their
+gene: the number of targets between each breakpoint and the nearer end of its
+gene (part 2c). Part 2d compares the offset standard deviation of each gene
+in the PoN members with the true tau_g: the mean and the standard deviation,
 over genes and runs, of log(estimate / tau_g).
 
 Part 3 gives, for each CNV size and sign, in runs without gene offsets
@@ -67,9 +68,10 @@ from ifcnv.config import NormalizeConfig, SegmentConfig
 from ifcnv.counts import RunCounts
 from ifcnv.noise import fit_noise
 from ifcnv.normalize import normalize
-from ifcnv.pon import chromosome_blocks, select_pon
+from ifcnv.pon import select_pon
 from ifcnv.segment import (
     Chain,
+    block_slices,
     neighbour_gaps,
     null_profiles,
     optimal_partition,
@@ -107,7 +109,7 @@ def make_panel() -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
             position += 1_000_000
             g += 1
     starts = np.asarray(start)
-    names = [f"T{i:04d}" for i in range(len(starts))]
+    names = [f"G{g:02d}_T{i:04d}" for i, g in enumerate(gene)]
     targets = make_targets(chrom, starts, starts + 150, names)
     gaps = neighbour_gaps(targets)
     rho = np.where(gaps < 0, 0.85, np.where(gaps < 10_000, 0.3, 0.0))
@@ -167,16 +169,17 @@ def simulate(
     return RunCounts(targets, counts), cnvs
 
 
-def realised_alpha(result, targets: pd.DataFrame, profiles: int, seed: int) -> float:
+def realised_alpha(result, profiles: int, seed: int) -> float:
     """Fraction of profiles simulated from the fitted model (a typical sample)
-    that get a breakpoint with the penalty of the run."""
-    sigma, rho, blocks, tau2 = result.typical_sd, result.rho, result.blocks, result.tau2
+    that get a breakpoint in some gene with the penalty of the run."""
+    sigma, rho = result.typical_sd, result.rho
     rng = np.random.default_rng(seed)
     any_breakpoint = np.zeros(profiles, dtype=bool)
-    for rows in chromosome_blocks(targets["chrom"].to_numpy()):
-        r, b = rho[rows.start : rows.stop - 1], blocks[rows]
-        x = null_profiles(sigma[rows], r, profiles, rng, b, np.sqrt(tau2[rows]))
-        chain = Chain(x, sigma[rows], r, b, tau2[rows])
+    for rows in block_slices(result.blocks):
+        if rows.stop - rows.start < 2:
+            continue
+        r = rho[rows.start : rows.stop - 1]
+        chain = Chain(null_profiles(sigma[rows], r, profiles, rng), sigma[rows], r)
         any_breakpoint |= np.array([len(s) > 1 for s in optimal_partition(chain, result.penalty)])
     return float(any_breakpoint.mean())
 
@@ -187,10 +190,8 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, taus: np.ndarray, part1: boo
     pon = select_pon(normalized.log2_depth, targets)
     noise = fit_noise(pon.log2_ratio, normalized.log2_depth, targets, pon)
     position = pd.Series(np.arange(len(targets)), index=targets["name"])
-    chrom = targets["chrom"].to_numpy()
-    genes_of = {c: len(np.unique(gene[chrom == c])) for c in np.unique(chrom)}
-    one_gene = {c: int((chrom == c).sum()) for c, k in genes_of.items() if k == 1}
-    two_genes = {c: int((chrom == c).sum()) for c, k in genes_of.items() if k == 2}
+    gene_first = pd.Series(np.arange(len(gene))).groupby(gene).min().to_numpy()
+    gene_last = pd.Series(np.arange(len(gene))).groupby(gene).max().to_numpy()
     with_cnv = {f"S{sample:02d}" for sample, *_ in cnvs}
     members = set(pon.samples.index[pon.samples["in_pon"]])
     records = []
@@ -208,7 +209,7 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, taus: np.ndarray, part1: boo
                 {
                     "part": 1,
                     "alpha": config.alpha,
-                    "realised": realised_alpha(result, targets, 4000, seed=1),
+                    "realised": realised_alpha(result, 4000, seed=1),
                 }
             )
         segments = result.segments.assign(
@@ -217,12 +218,14 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, taus: np.ndarray, part1: boo
         )
         null = result.samples.drop(index=list(with_cnv))
         if setting == "pair":
+            # Breakpoints: starts of segments inside a gene; the targets
+            # between each and the nearer end of its gene.
             starts = segments.loc[~segments["sample"].isin(with_cnv), "first"].to_numpy()
-            starts = starts[(starts > 0) & (chrom[starts - 1] == chrom[starts])]
-            boundary = int((gene[starts] != gene[starts - 1]).sum())
-            records.append(
-                {"part": "2c", "between genes": boundary, "inside genes": len(starts) - boundary}
+            starts = starts[starts > gene_first[gene[starts]]]
+            edge = np.minimum(
+                starts - gene_first[gene[starts]], gene_last[gene[starts]] - starts + 1
             )
+            records += [{"part": "2c", "edge": int(e)} for e in edge]
         for sample, row in null.iterrows():
             records.append(
                 {
@@ -234,8 +237,8 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, taus: np.ndarray, part1: boo
             )
         whole = segments[
             ~segments["sample"].isin(with_cnv)
-            & segments["chrom"].isin(list(one_gene))
-            & (segments["targets"] == segments["chrom"].map(one_gene))
+            & (segments["first"] == gene_first[gene[segments["first"]]])
+            & (segments["last"] == gene_last[gene[segments["first"]]])
         ]
         records += [{"part": "t", "setting": setting, "t": t} for t in whole["t"]]
         if setting == "pair":
@@ -243,12 +246,6 @@ def analyse(run: RunCounts, cnvs, gene: np.ndarray, taus: np.ndarray, part1: boo
             factor = np.where(whole["sample"].isin(members), 1.0, result.selection)
             unoffset = whole["log2_ratio"] / np.sqrt(whole["se"] ** 2 - result.tau2[first] * factor)
             records += [{"part": "t", "setting": "pair, no offset", "t": t} for t in unoffset]
-            spanning = segments[
-                ~segments["sample"].isin(with_cnv)
-                & segments["chrom"].isin(list(two_genes))
-                & (segments["targets"] == segments["chrom"].map(two_genes))
-            ]
-            records += [{"part": "t", "setting": "pair, two genes", "t": t} for t in spanning["t"]]
         for sample, first, last, change in cnvs:
             own = segments[segments["sample"] == f"S{sample:02d}"]
             overlap = (np.minimum(own["last"], last) - np.maximum(own["first"], first) + 1).clip(
@@ -328,13 +325,27 @@ def main() -> None:
 
     part_t = table[table["part"] == "t"].pivot_table(
         index=index, columns="setting", values="t", aggfunc="std"
-    )[[*SETTINGS, "pair, no offset", "pair, two genes"]]
-    print("\nPart 2b. Standard deviation of t, whole chromosomes of samples without CNV\n")
+    )[[*SETTINGS, "pair, no offset"]]
+    print("\nPart 2b. Standard deviation of t, whole genes of samples without CNV\n")
     print(markdown(part_t, digits=2))
 
-    part2c = table[table["part"] == "2c"].groupby(index)[["between genes", "inside genes"]]
-    print("\nPart 2c. Breakpoints in samples without CNV (pair, alpha = 0.05), all replicates\n")
-    print(markdown(part2c.sum().astype(float), digits=0))
+    print("\nPart 2c. Breakpoints in samples without CNV (pair, alpha = 0.05), all replicates,")
+    print("by the number of targets between the breakpoint and the nearer end of its gene\n")
+    edges = table[table["part"] == "2c"].copy()
+    if len(edges):
+        edges["targets to the gene end"] = pd.cut(
+            edges["edge"], [0, 1, 2, 5, np.inf], labels=["1", "2", "3-5", "6+"]
+        )
+        part2c = edges.pivot_table(
+            index=index,
+            columns="targets to the gene end",
+            values="edge",
+            aggfunc="size",
+            observed=False,
+        ).fillna(0)
+        print(markdown(part2c.astype(float), digits=0))
+    else:
+        print("None.")
 
     part2d = table[table["part"] == "2d"].pivot_table(
         index=index, columns="setting", values="log ratio", aggfunc=["mean", "std"]

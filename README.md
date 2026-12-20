@@ -42,17 +42,21 @@ then works on the count matrix of one run:
    moderated by empirical Bayes, times a noise factor per sample. A sample of
    the panel of normals is tested against the variance of the other members,
    so that its own CNVs cannot hide in it.
-5. **Segmentation.** Each sample is cut into runs of consecutive targets that
-   share one log2 ratio. The model allows for noise correlated between
-   neighbouring targets, and for gene offsets: a block of targets less than
-   100 kb apart (roughly a gene) can move as a whole from sample to sample
+5. **Segmentation.** Each gene is a unit: the targets that share a gene name
+   in the BED file, or, for targets without one, runs of targets less than
+   100 kb apart. Within a gene, the segmentation cuts out pieces of
+   consecutive targets that share one log2 ratio, where the data call for
+   it. The model allows for noise correlated between neighbouring targets,
+   and for gene offsets: a gene can move as a whole from sample to sample
    without a CNV. The penalty of a breakpoint is set by simulation.
-6. **Calls.** Each segment, and each target alone, is tested against the
-   baseline of its sample (the level of its neutral targets). `--alpha` is
-   split in three equal parts: breakpoints, segment levels and single targets.
-   A significant change gets an integer copy number (germline profile) or a
-   class (somatic profile), and flags. Adjacent calls in the same state are
-   merged.
+6. **Calls.** Each unit (a gene, or a piece of a gene), each target alone
+   and, with `--genome`, each chromosome arm that the panel covers, is
+   tested against the baseline of its sample (the level of its units without
+   a change). `--alpha` is split in three equal parts (four with arms):
+   breakpoints within genes, levels of units, single targets (and arms). A
+   significant change gets an integer copy number (germline profile) or a
+   class (somatic profile), and flags. Adjacent calls in the same state on a
+   chromosome are merged.
 7. **Limits of detection** (germline profile). For each exon of each sample,
    the probability that a deletion or a duplication of one copy of that exon
    would have been called, the copy number called with a probability of 95 %,
@@ -135,6 +139,10 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
 - `--alpha` (0.05) is the probability that a sample without CNV gets a call.
   In simulations, samples get about twice as many false calls, inside the
   panel of normals and outside it alike (`docs/design.md`, section 10).
+- `--genome hg19` or `--genome hg38` also tests the level of each chromosome
+  arm that the panel covers: its targets span more than half of the arm
+  and come from two genes or more. The panels of a few dozen genes cover
+  none; a panel with a backbone of probes along the chromosomes does.
 - `--no-report` skips the HTML report, `--no-vcf` the VCF files, and
   `--no-lod` the limits of detection. `--lod-level` (0.95) sets the
   probability of detection that defines a limit of detection and a negative
@@ -148,12 +156,13 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
 | File | Content |
 |---|---|
 | `report.html` | The run in one page, to read in a browser: the calls with their filters, the profile of each sample, its exons that are not negative, the targets of a call in every sample of the run, quality control and provenance (see below) |
-| `calls.tsv` | One row per call: sample, coordinates, first and last target, genes and exons, log2 ratio against the baseline of the sample with its standard error, t-statistic and degrees of freedom, adjusted p-value, copy number with its 95 % interval (germline) or class (somatic), flags |
+| `calls.tsv` | One row per call: sample, coordinates, first and last target, genes and exons, arm, source of the call (`gene`, `segment` for a piece of a gene, `arm` or `target`), log2 ratio against the baseline of the sample with its standard error, t-statistic and degrees of freedom, adjusted p-value, copy number with its 95 % interval (germline) or class (somatic), flags |
 | `vcf/<sample>.vcf` | The calls of each sample in VCF 4.4 (`<DEL>`, `<DUP>`); the flags that put a call in doubt are its filters |
 | `genes.tsv` | Level of every gene in every sample |
 | `lod.tsv` | Germline profile: one row per sample and exon, with the probability that a one-copy deletion or duplication of the exon would be called (`power_del`, `power_dup`), the limits of detection in copies, the log2 ratio of the exon against the baseline, the likelihood ratios (log10, positive values favour the normal copy number) and a status: `call`, `suggestive`, `low_power`, `ambiguous` or `negative` (`docs/design.md`, section 12) |
 | `samples.tsv` | Baseline, tests and flags of each sample, and its numbers of exons evaluated, negative for a deletion, negative for a duplication and suggestive of a change |
-| `segments.tsv` | Segments of each sample: log2 ratio, standard error (gene offsets included), t-statistic and test against the baseline |
+| `segments.tsv` | Units of each sample (genes, and the pieces of genes cut by the segmentation): log2 ratio, standard error (gene offsets included), t-statistic and test against the baseline |
+| `arms.tsv` | With `--genome`: the test of every arm the panel covers, in every sample |
 | `pon.tsv` | Features and anomaly score of each sample, whether it is in the panel of normals, its noise factor and its number of breakpoints |
 | `qc_targets.tsv`, `qc_samples.tsv` | Status of each target and sample, and why it was left out |
 | `log2_depth.tsv`, `log2_ratio.tsv`, `z_score.tsv` | Normalised log2 depths, log2 ratios to the panel of normals, and these ratios divided by their standard deviation (for a member of the panel of normals, the standard deviation of the other members) |
@@ -188,19 +197,19 @@ Flags of the calls:
 In the simulations of `docs/design.md` (sections 10 and 12), at
 `--alpha 0.05`, in runs of 12 to 48 samples:
 
-- A loss of one copy is found in 93 to 98 % of cases, from one target to a
+- A loss of one copy is found in 92 to 98 % of cases, from one target to a
   whole gene.
-- A gain of one copy is harder to find: 36 to 77 %.
-- A sample without CNV gets a call in 9 to 10 % of cases, about twice
-  `--alpha`. Half of these calls come from single targets: the noise model
-  gives the variance of a target more degrees of freedom than it has when
-  gene offsets are large.
+- A gain of one copy is harder to find: 35 to 81 %.
+- A sample without CNV gets a call in 9 to 11 % of cases, about twice
+  `--alpha`. About half of these calls come from single targets: the noise
+  model gives the variance of a target more degrees of freedom than it has
+  when gene offsets are large.
 - Gene offsets as large as the change hide it.
 - Of the exons whose deletion or duplication would be called with a
   probability of 95 % or more (`lod.tsv`), 98 % were found, and no exon
   with a missed CNV was `negative`. Between 50 and 99 %, the probability is
   optimistic, by up to 0.12: 0.92 predicted for 0.80 found between 0.9 and
-  0.95. By chance, 0.5 to 1 % of the exons are `suggestive` of each change
+  0.95 (40 exons). By chance, 0.5 to 1 % of the exons are `suggestive` of each change
   in the runs we looked at (at most 1.6 % in theory).
 
 In a simulated tumour panel (`docs/design.md`, section 13, and the full
@@ -208,10 +217,19 @@ report `docs/tumour_panel_report.md`: runs of 24 tumour samples, 30 genes
 with one target per coding exon, purities from 0.20 to 0.70), with
 `--profile somatic`:
 
-- EGFR amplified to 10 copies is found in 88 % of the runs (86 of the 87
-  outside the noisy samples), MET at 6 copies in 60 %, and CDKN2A deleted on
-  both copies in 34 % (72 % above a purity of 0.54). Changes of one copy in
-  the tumour cells are found in 0 to 34 % of the runs.
+- EGFR amplified to 10 copies is found in 84 % of the runs (82 of the 87
+  outside the noisy samples), MET at 6 copies in 76 %, and CDKN2A deleted on
+  both copies in 37 % (75 % above a purity of 0.54). Changes of one copy in
+  the tumour cells are found in 0 to 9 % of the runs.
+- Genes are tested one by one: a change of several genes is found only
+  where each gene's change is significant. The gain of chromosome 7 (its
+  three genes in the panel) is found in 1 % of the runs.
+- `recurrent` filters a change found in three samples of the run or more.
+  Three samples of each simulated run gain EGFR, and the filter removes 6 %
+  of the EGFR amplifications outside the noisy samples at the calibrated
+  noise and 34 % at half noise, where the gain of chromosome 7 is called
+  more often. In a series of tumours of one type, it would
+  also filter its frequent changes.
 - The purity (`--purity`) does not change the tests, only the copy number
   and the class of a call. As calls classed neutral are dropped, it can
   still add calls of small changes in samples of low purity.

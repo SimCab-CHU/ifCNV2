@@ -238,6 +238,7 @@ def report_data(
             "end": _numbers(calls["end"], digits=0),
             "targets": _numbers(calls["targets"], digits=0),
             "genes": _texts(calls["genes"]),
+            "arm": _texts(calls["arm"]),
             "exons": _texts(calls["exons"]),
             "annotation": _texts(calls["annotation"]),
             "source": _texts(calls["source"]),

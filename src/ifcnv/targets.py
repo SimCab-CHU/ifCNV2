@@ -4,11 +4,14 @@ A target table is a :class:`pandas.DataFrame` with one row per target and the
 columns ``chrom``, ``start`` and ``end`` (BED convention: 0-based start, end
 excluded), ``name``, ``region`` and ``length``, plus ``gc`` once annotated by
 :func:`annotate_gc`. Rows are in genomic order (see :func:`chrom_sort_key`).
+The region of a target is its gene, read from its name; it is empty for a
+target without a name, or named by its coordinates (``chr1:1001-2000``).
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -26,6 +29,9 @@ TARGET_COLUMNS = ("chrom", "start", "end", "name", "region", "length")
 _SEX_CHROMOSOMES = frozenset({"X", "Y"})
 _MITOCHONDRIAL = frozenset({"M", "MT"})
 _BED_HEADER_PREFIXES = ("#", "track", "browser")
+
+#: A name made of coordinates, such as ``chr1:1001-2000``: no gene.
+_COORDINATE_NAME = re.compile(r"^[^\s:]+:\d[\d,]*-\d[\d,]*$")
 
 
 def _strip_chr(chrom: str) -> str:
@@ -81,6 +87,12 @@ def region_of(name: str, config: TargetConfig) -> str:
         return name
 
 
+def is_coordinate_name(name: str) -> bool:
+    """True for a name made of coordinates (``chr1:1001-2000``), which names
+    no gene."""
+    return bool(_COORDINATE_NAME.match(name))
+
+
 def exon_of(name: str, config: TargetConfig) -> str | None:
     """Exon of a target name: field ``exon_field`` of the name, or None when
     the field is not set or the name has too few fields."""
@@ -114,6 +126,8 @@ def make_targets(
     Targets without a name are named ``chrom:start-end``, with a 1-based start
     as in genome browsers. Two targets with the same interval are an error; two
     targets with the same name are allowed (BED files often repeat gene names).
+    The region of a target is its gene (:func:`region_of`), empty for a target
+    without a name or named by its coordinates.
     """
     config = config or TargetConfig()
     chroms = [str(c) for c in chrom]
@@ -154,7 +168,7 @@ def make_targets(
     if duplicated.any():
         row = table[duplicated].iloc[0]
         raise InputError(f"interval {row['chrom']}:{row['start']}-{row['end']} is listed twice")
-    table["region"] = [region_of(n, config) for n in table["name"]]
+    table["region"] = ["" if is_coordinate_name(n) else region_of(n, config) for n in table["name"]]
     table["length"] = table["end"] - table["start"]
     return table
 

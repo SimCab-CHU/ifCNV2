@@ -13,9 +13,10 @@ Every run goes through ``normalize`` (no GC correction), ``select_pon``,
 alpha = 0.05 and 0.01, as ``ifcnv call`` does.
 
 Part 1 gives, for the samples without CNV, the fraction with at least one
-call (the per-sample family-wise error rate, which alpha bounds), with at
-least one call from the segments and from the single-target tests, and with
-at least one call without a filter flag (``PASS`` in the VCF).
+breakpoint within a gene, with at least one call (the per-sample family-wise
+error rate, which alpha bounds), with at least one call from the levels of
+genes or pieces of genes and from the single-target tests, and with at least
+one call without a filter flag (``PASS`` in the VCF).
 
 Part 2 gives, for each CNV size and change, the fraction found (a call of the
 right type with a reciprocal overlap of at least 50 % in targets), found with
@@ -42,7 +43,6 @@ from ifcnv.noise import fit_noise
 from ifcnv.normalize import normalize
 from ifcnv.pon import select_pon
 from ifcnv.segment import segment_run
-from ifcnv.targets import make_targets
 
 SIZES = (1, 2, 3, 5, 10, 0)  # 0: a whole gene
 CHANGES = (-1.0, 0.58)
@@ -81,7 +81,6 @@ def analyse(run, cnvs, gene: np.ndarray) -> tuple[list[dict], dict[str, float]]:
     times["normalize, PoN, noise"] = time.perf_counter() - start
     position = pd.Series(np.arange(len(targets)), index=targets["name"])
     sizes = np.bincount(gene)
-    chromosomes = targets["chrom"].nunique()
     truth = {f"S{sample:02d}": (first, last, change) for sample, first, last, change in cnvs}
     records = []
     for alpha in ALPHAS:
@@ -119,9 +118,9 @@ def analyse(run, cnvs, gene: np.ndarray) -> tuple[list[dict], dict[str, float]]:
                         "part": 1,
                         "alpha": alpha,
                         "in_pon": bool(row["in_pon"]),
-                        "breakpoint": int(row["segments"]) > chromosomes,
+                        "breakpoint": bool(segmentation.samples.loc[sample, "breakpoints"] > 0),
                         "any call": len(own) > 0,
-                        "segment call": bool((own["source"] == "segment").any()),
+                        "segment call": bool(own["source"].isin(["gene", "segment"]).any()),
                         "single-target call": bool((own["source"] == "target").any()),
                         "PASS call": bool((~own["filtered"]).any()),
                         "gene t2": float(np.sum(genes["t"].to_numpy(dtype=float) ** 2)),
@@ -169,8 +168,6 @@ def main() -> None:
     logging.getLogger("ifcnv").setLevel(logging.ERROR)
 
     targets, gene, rho = make_panel()
-    names = [f"G{g:02d}_{name}" for g, name in zip(gene, targets["name"], strict=True)]
-    targets = make_targets(targets["chrom"], targets["start"], targets["end"], names)
     print(f"Panel: {len(targets)} targets, {gene.max() + 1} genes\n")
     records, timing = [], []
     for n in args.sizes:

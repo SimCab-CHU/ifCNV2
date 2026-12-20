@@ -1,5 +1,13 @@
 # Simulated tumour panel: report of the benchmark of the somatic profile
 
+> **Version.** This report gives the results of commit 17a67be, which
+> segmented whole chromosomes. Genes are now the units of the segmentation
+> and of the calls (D§9, D§10). The results of the current version, with a
+> comparison with 17a67be on the same runs, are in D§13; the outputs of its
+> scripts are in `benchmarks/results/tumour_panel/`, and those of 17a67be,
+> from which every table here is copied, in
+> `benchmarks/results/tumour_panel/17a67be/`.
+
 This report gives the design, the results, their interpretation and the
 reproduction of the benchmark of the somatic profile of ifCNV 2 on a
 simulated tumour panel (`benchmarks/tumour_panel_simulation.py`). A summary
@@ -7,7 +15,7 @@ is in [`docs/design.md`, section 13](design.md#13-simulated-tumour-panel-somatic
 (D§*n* below refers to section *n* of `docs/design.md`), and in Table 5 of
 [`docs/methods.md`](methods.md). The outputs of the scripts, from which every
 table here is copied, are in
-[`benchmarks/results/tumour_panel/`](../benchmarks/results/tumour_panel/).
+[`benchmarks/results/tumour_panel/17a67be/`](../benchmarks/results/tumour_panel/17a67be/).
 
 | | |
 |---|---|
@@ -828,7 +836,7 @@ False calls per sample:
   whose estimated factor stayed at 2 or less.
 
 The other tables of the half-noise series are in
-`benchmarks/results/tumour_panel/half_noise.md` and
+`benchmarks/results/tumour_panel/17a67be/half_noise.md` and
 `half_noise_analysis.md`.
 
 ## 6. GC correction
@@ -1088,7 +1096,9 @@ Each simulation writes `tumour_panel.md`, `changes.tsv` (one row per change,
 condition and run), `false_calls.tsv` (one row per sample, condition and
 run) and one directory per run with its counts, targets, truth, purities and
 the outputs of ifCNV 2. Each analysis writes `tumour_panel_analysis.md`. The
-files of `benchmarks/results/tumour_panel/` are these markdown outputs:
+files of `benchmarks/results/tumour_panel/17a67be/` are these markdown
+outputs (the same names, for the current version, in
+`benchmarks/results/tumour_panel/`):
 
 | File | Output |
 |---|---|

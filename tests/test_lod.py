@@ -162,11 +162,11 @@ def test_breakpoint_gain_is_the_cost_of_the_segment():
     )
     np.testing.assert_array_equal(units.of_targets(), exon_of_target)
     for segment_first, segment_last in (
-        (np.array([0]), np.array([13])),  # the whole chromosome: segments across blocks
-        (np.array([0, 4, 9]), np.array([3, 8, 13])),  # segments within and across blocks
+        (np.array([0, 4, 11]), np.array([3, 10, 13])),  # whole blocks (genes)
+        (np.array([0, 4, 9, 11]), np.array([3, 8, 10, 13])),  # a gene in two segments
     ):
         for column in range(2):
-            k, cuts, gain = breakpoint_terms(sums, tau2, column, units, segment_first, segment_last)
+            k, cuts, gain = breakpoint_terms(sums, column, units, segment_first, segment_last)
             for u in range(len(units)):
                 a, b = int(units.first[u]), int(units.last[u])
                 s = int(segment_first[segment_last >= a][0])

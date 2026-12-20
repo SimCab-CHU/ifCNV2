@@ -325,6 +325,7 @@ def run_ifcnv(directory: Path, fasta: Path | None, condition: str, seed: int):
         "-b", str(directory / "targets.bed"),
         "-o", str(out),
         "--exon-field", "1",
+        "--genome", "hg38",
         "--profile", "somatic",
         "--seed", str(seed),
         "--no-vcf", "--no-report", "--no-lod", "-q",

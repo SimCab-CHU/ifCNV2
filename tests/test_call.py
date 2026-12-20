@@ -10,6 +10,7 @@ import pytest
 from runfactory import Cnv, simulate_depth
 
 from ifcnv.call import (
+    ARM_TEST_COLUMNS,
     CALL_COLUMNS,
     GENE_COLUMNS,
     MAX_DF,
@@ -17,6 +18,7 @@ from ifcnv.call import (
     TEST_COLUMNS,
     Contraster,
     RunSums,
+    alpha_parts,
     call_run,
     deletion_residuals,
     germline_state,
@@ -29,6 +31,7 @@ from ifcnv.call import (
     purity_corrected,
     read_annotation,
     read_purity,
+    run_arms,
     satterthwaite_df,
     somatic_class,
     somatic_state,
@@ -38,7 +41,7 @@ from ifcnv.config import CallConfig, SegmentConfig, TargetConfig
 from ifcnv.errors import InputError
 from ifcnv.noise import fit_noise
 from ifcnv.pon import select_pon
-from ifcnv.segment import segment_run
+from ifcnv.segment import segment_run, target_blocks
 from ifcnv.targets import exon_of, make_targets
 from ifcnv.vcf import phred, write_vcf
 
@@ -57,6 +60,15 @@ def test_ranges():
     assert subtract_ranges([(0, 9), (20, 29)], [(3, 5)]) == [(0, 2), (6, 9), (20, 29)]
     assert subtract_ranges([(0, 9)], [(0, 9)]) == []
     assert subtract_ranges([(0, 9), (20, 29)], [(8, 21)]) == [(0, 7), (22, 29)]
+    # Several ranges removed, in any order, overlapping or adjacent.
+    ranges = [(0, 9), (20, 29), (40, 49)]
+    removed = [(45, 60), (2, 3), (3, 4), (25, 25), (26, 27), (8, 8)]
+    expected = [(0, 1), (5, 7), (9, 9), (20, 24), (28, 29), (40, 44)]
+    assert subtract_ranges(ranges, removed) == expected
+    rows = set().union(*(range(a, b + 1) for a, b in ranges))
+    rows -= set().union(*(range(a, b + 1) for a, b in removed))
+    assert set().union(*(range(a, b + 1) for a, b in expected)) == rows
+    assert subtract_ranges(ranges, []) == ranges
     assert mask_ranges(np.array([0, 1, 1, 0, 1], dtype=bool)) == [(1, 2), (4, 4)]
     assert mask_ranges(np.zeros(3, dtype=bool)) == []
 
@@ -502,6 +514,9 @@ def test_call_run_tables(simulated_calls):
     assert result.calls.columns.tolist() == list(CALL_COLUMNS)
     assert result.samples.columns.tolist() == list(SAMPLE_COLUMNS)
     assert result.genes.columns.tolist() == list(GENE_COLUMNS)
+    assert result.arms.columns.tolist() == list(ARM_TEST_COLUMNS)
+    assert result.arms.empty  # no genome build
+    assert result.alpha_parts == 3
     assert set(TEST_COLUMNS) <= set(result.segments.columns)
     assert result.samples.index.tolist() == pon.log2_ratio.columns.tolist()
     assert len(result.genes) == 30 * 12
@@ -521,6 +536,8 @@ def test_call_run_finds_the_changes(simulated_calls):
     assert whole["targets"].iloc[0] == 30
     assert whole["exons"].iloc[0] == "E1-E10"
     assert whole["annotation"].iloc[0] == "FEATURE"
+    assert whole["source"].iloc[0] == "gene"
+    assert whole["arm"].iloc[0] == ""  # no genome build
     assert whole["log2_ratio"].iloc[0] == pytest.approx(-1, abs=0.15)
     assert whole["df"].iloc[0] < 100  # the offsets dominate
 
@@ -530,6 +547,7 @@ def test_call_run_finds_the_changes(simulated_calls):
     assert (short["first_target"].iloc[0], short["last_target"].iloc[0]) == (gene7[10], gene7[13])
     assert short["cn"].iloc[0] == 1
     assert short["df"].iloc[0] > 100  # the noise dominates
+    assert short["source"].iloc[0] == "segment"
 
     single = calls.loc[["S07"]]
     assert len(single) == 1
@@ -537,6 +555,7 @@ def test_call_run_finds_the_changes(simulated_calls):
     assert single["targets"].iloc[0] == 1
     assert "single_target" in single["flags"].iloc[0]
     assert single["cn"].iloc[0] == 0
+    assert single["source"].iloc[0] == "segment"  # two breakpoints around it
 
     gain = calls.loc[["S09"]]
     assert len(gain) == 1
@@ -552,6 +571,7 @@ def test_call_run_finds_the_changes(simulated_calls):
     recurrent = recurrent[recurrent["chrom"] == "chr6"]
     assert len(recurrent) == 3
     assert recurrent["flags"].str.contains("recurrent").all()
+    assert (recurrent["source"] == "gene").all()
     assert not calls.loc[["S03", "S05", "S09"], "flags"].str.contains("recurrent").any()
 
     # Few false calls (alpha = 0.05 per sample, 30 samples).
@@ -600,6 +620,119 @@ def test_somatic_run(simulated_calls):
         )
 
 
+#: Arms of the arm test (hg38): chromosome, start and end of each arm, and the
+#: number of genes placed along it.
+ARM_LAYOUT = {
+    "1p": ("chr1", 0, 123_400_000, 6),
+    "1q": ("chr1", 123_400_000, 248_956_422, 6),
+    "2p": ("chr2", 0, 93_900_000, 6),
+    "2q": ("chr2", 93_900_000, 242_193_529, 6),
+    "3p": ("chr3", 0, 90_900_000, 6),
+    "3q": ("chr3", 90_900_000, 198_295_559, 6),
+    "7p": ("chr7", 0, 60_100_000, 6),
+    "7q": ("chr7", 60_100_000, 159_345_973, 10),
+}
+
+
+def arm_targets() -> pd.DataFrame:
+    """Genes of 10 targets spread along the arms of ``ARM_LAYOUT``."""
+    chrom, start, name = [], [], []
+    gene = 0
+    for chrom_name, arm_start, arm_end, n_genes in ARM_LAYOUT.values():
+        for position in np.linspace(0.02, 0.97, n_genes):
+            first = int(arm_start + position * (arm_end - arm_start))
+            chrom += [chrom_name] * 10
+            start += list(range(first, first + 20_000, 2000))
+            name += [f"G{gene}_E{t + 1}" for t in range(10)]
+            gene += 1
+    start = np.asarray(start)
+    return make_targets(chrom, start, start + 120, name)
+
+
+def test_call_run_tests_chromosome_arms():
+    targets = arm_targets()
+    regions = targets["region"].to_numpy()
+    arm_genes = {}
+    for arm, (chrom_name, arm_start, arm_end, _) in ARM_LAYOUT.items():
+        on = (targets["chrom"] == chrom_name) & targets["start"].between(arm_start, arm_end)
+        arm_genes[arm] = list(dict.fromkeys(regions[on.to_numpy()]))
+    rows = {arm: np.flatnonzero(np.isin(regions, genes)) for arm, genes in arm_genes.items()}
+    chrom_rows = {c: np.flatnonzero(targets["chrom"].to_numpy() == c) for c in ("chr7",)}
+
+    def cnv(arm: str, log2: float, sample: int, genes: slice = slice(None)) -> list[Cnv]:
+        chrom_name = ARM_LAYOUT[arm][0]
+        offset = chrom_rows.get(chrom_name, np.flatnonzero(targets["chrom"] == chrom_name))[0]
+        changes = []
+        for gene in arm_genes[arm][genes]:
+            gene_rows = np.flatnonzero(regions == gene)
+            changes.append(Cnv(sample, chrom_name, int(gene_rows[0] - offset), 10, log2))
+        return changes
+
+    cnvs = [
+        *cnv("7q", 0.3, 3),  # a weak gain of 7q
+        *cnv("7q", -3.0, 5, slice(4, 5)),  # a focal deletion on 7q
+        *cnv("7p", 0.3, 7),  # a weak gain of chromosome 7
+        *cnv("7q", 0.3, 7),
+    ]
+    depth = simulate_depth(
+        targets,
+        24,
+        noise=0.15,
+        correlation=0.5,
+        gene_offset=0.04,
+        genes=regions,
+        cnvs=cnvs,
+        seed=11,
+    )
+    config = CallConfig(profile="somatic", genome="GRCh38")
+    blocks = target_blocks(targets, SegmentConfig().block_gap)
+    arms = run_arms(targets, config, blocks)
+    assert arms.table["covered"].all()
+    assert list(arms.table["arm"]) == list(ARM_LAYOUT)
+    assert (arms.label[rows["7q"]] == "7q").all()
+    parts = alpha_parts(arms)
+    assert parts == 4
+    assert alpha_parts(None) == 3
+    pon = select_pon(depth, targets)
+    noise = fit_noise(pon.log2_ratio, depth, targets, pon)
+    segmentation = segment_run(
+        pon.log2_ratio, noise, targets, pon, config.segment_config(400, parts=parts)
+    )
+    assert segmentation.alpha == pytest.approx(0.05 / 4)
+    result = call_run(pon.log2_ratio, targets, pon, noise, segmentation, config)
+    assert result.alpha_parts == 4
+    table = result.arms.set_index(["sample", "arm"])
+    assert len(table) == 24 * len(ARM_LAYOUT)
+    calls = result.calls
+
+    # The gain of 7q: an arm call.
+    gain = calls[(calls["sample"] == "S03") & (calls["source"] == "arm")]
+    assert len(gain) == 1
+    assert (gain["arm"].iloc[0], gain["class"].iloc[0], gain["type"].iloc[0]) == (
+        "7q",
+        "gain",
+        "DUP",
+    )
+    assert gain["log2_ratio"].iloc[0] == pytest.approx(0.3, abs=0.08)
+    assert table.loc[("S03", "7q"), "significant"]
+    # The focal deletion: a gene call; the level of 7q leaves it out.
+    focal = calls[calls["sample"] == "S05"]
+    assert len(focal) == 1
+    assert (focal["source"].iloc[0], focal["arm"].iloc[0]) == ("gene", "7q")
+    assert focal["genes"].iloc[0] == arm_genes["7q"][4]
+    row = table.loc[("S05", "7q")]
+    assert (row["units"], row["significant_units"], row["blocks"]) == (10, 1, 9)
+    assert not row["significant"]
+    # The gain of chromosome 7: the calls of its two arms are merged.
+    whole = calls[(calls["sample"] == "S07") & (calls["source"] == "arm")]
+    assert len(whole) == 1
+    assert whole["arm"].iloc[0] == "7p,7q"
+    assert whole["targets"].iloc[0] == len(chrom_rows["chr7"])
+    # No arm call elsewhere.
+    others = calls[(calls["source"] == "arm") & ~calls["sample"].isin(["S03", "S07"])]
+    assert others.empty
+
+
 def test_write_vcf(tmp_path, simulated_calls):
     targets, result = simulated_calls["targets"], simulated_calls["result"]
     path = tmp_path / "S03.vcf"
@@ -629,7 +762,9 @@ def test_write_vcf(tmp_path, simulated_calls):
     assert record.qual == pytest.approx(phred(call["p_adjusted"]), abs=0.1)
     assert list(record.filter) == ["PASS"]
     # A sample without calls gets a header only.
-    write_vcf(result.calls, "S00", targets, tmp_path / "S00.vcf", profile="somatic", contigs={})
-    assert not [line for line in (tmp_path / "S00.vcf").read_text().splitlines() if line[0] != "#"]
+    quiet = next(s for s in result.samples.index if s not in set(result.calls["sample"]))
+    write_vcf(result.calls, quiet, targets, tmp_path / "quiet.vcf", profile="somatic", contigs={})
+    lines = (tmp_path / "quiet.vcf").read_text().splitlines()
+    assert not [line for line in lines if line[0] != "#"]
     assert phred(0.0) == 999.0
     assert phred(0.1) == pytest.approx(10.0)

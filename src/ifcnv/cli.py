@@ -99,6 +99,15 @@ def _thresholds(text: str) -> tuple[float, ...]:
     return values
 
 
+def _genome(text: str) -> str:
+    from ifcnv.arms import genome_build
+
+    try:
+        return genome_build(text)
+    except InputError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _file_name(sample: str) -> str:
     """A file name for a sample: characters other than letters, digits, '.',
     '-' and '_' become '_'."""
@@ -229,7 +238,8 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
             "Call the copy-number variants of one run from its count matrix. Writes "
             "calls.tsv, one VCF file per sample (vcf/), an HTML report (report.html), "
             "the limits of detection of each exon (lod.tsv, germline profile), "
-            "genes.tsv, samples.tsv, segments.tsv, and the intermediate tables "
+            "genes.tsv, samples.tsv, segments.tsv, arms.tsv (with --genome), and the "
+            "intermediate tables "
             "qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, pon.tsv, log2_ratio.tsv, "
             "noise_targets.tsv, z_score.tsv, correlation.tsv and offsets.tsv, with "
             "provenance_call.json."
@@ -349,8 +359,20 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         default=call_defaults.alpha,
         metavar="P",
         help=(
-            "probability that a sample without CNV gets a call, split in three between "
-            "breakpoints, segment levels and single targets (default: %(default)s)"
+            "probability that a sample without CNV gets a call, split in equal parts between "
+            "breakpoints within genes, levels of genes and pieces of genes, single targets "
+            "and, with --genome, levels of the chromosome arms the targets cover "
+            "(default: %(default)s)"
+        ),
+    )
+    calls.add_argument(
+        "--genome",
+        type=_genome,
+        metavar="BUILD",
+        help=(
+            "genome build of the targets (hg19, hg38, GRCh37 or GRCh38), which places the "
+            "centromeres: the level of each chromosome arm whose targets span more than half "
+            "its length, in two genes or more, is tested (default: no test of arms)"
         ),
     )
     calls.add_argument(
@@ -434,8 +456,9 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         metavar="N",
         help=(
             f"profiles simulated to set the breakpoint penalty: by default "
-            f"{segment_defaults.simulations}, or {MIN_EXCEEDANCES * ALPHA_PARTS} / alpha if "
-            "more; the time grows with the square of the number of targets per chromosome"
+            f"{segment_defaults.simulations}, or {MIN_EXCEEDANCES * ALPHA_PARTS} / alpha "
+            f"({MIN_EXCEEDANCES * (ALPHA_PARTS + 1)} / alpha with arms) if more; the time "
+            "grows with the square of the number of targets per gene"
         ),
     )
     add_logging_options(parser)
@@ -446,13 +469,13 @@ def run_call(args: argparse.Namespace) -> int:
     """``ifcnv call``: count matrix to copy-number calls."""
     import pandas as pd
 
-    from ifcnv.call import call_run, read_annotation, read_purity
+    from ifcnv.call import alpha_parts, call_run, read_annotation, read_purity, run_arms
     from ifcnv.counts import read_counts, write_matrix
     from ifcnv.noise import fit_noise
     from ifcnv.normalize import normalize
     from ifcnv.pon import select_pon
     from ifcnv.qc import run_qc
-    from ifcnv.segment import segment_run
+    from ifcnv.segment import segment_run, target_blocks
     from ifcnv.targets import annotate_gc, read_bed
 
     target_config = TargetConfig(
@@ -474,8 +497,12 @@ def run_call(args: argparse.Namespace) -> int:
         max_noise_factor=args.max_noise_factor,
         recurrent_samples=args.recurrent_samples,
         lod_level=args.lod_level,
+        genome=args.genome,
     )
-    segment_config = call_config.segment_config(args.simulations, args.seed)
+    # The parts of alpha depend on the arms the targets cover, known after the
+    # quality control: check the number of simulations for the most parts now.
+    most_parts = ALPHA_PARTS + int(args.genome is not None)
+    call_config.segment_config(args.simulations, args.seed, most_parts)
     if args.purity is not None and args.profile != "somatic":
         raise InputError("--purity applies to the somatic profile only")
     purity = None if args.purity is None else read_purity(args.purity)
@@ -490,6 +517,10 @@ def run_call(args: argparse.Namespace) -> int:
         run = run.with_targets(annotate_gc(run.targets, args.fasta))
     qc = run_qc(run, qc_config)
     kept = run.subset(qc.kept_targets, qc.kept_samples)
+    arms = run_arms(
+        kept.targets, call_config, target_blocks(kept.targets, SegmentConfig().block_gap)
+    )
+    segment_config = call_config.segment_config(args.simulations, args.seed, alpha_parts(arms))
     normalized = normalize(kept, normalize_config)
     pon = select_pon(normalized.log2_depth, kept.targets, pon_config)
     noise = fit_noise(pon.log2_ratio, normalized.log2_depth, kept.targets, pon, noise_config)
@@ -554,6 +585,8 @@ def run_call(args: argparse.Namespace) -> int:
     result.segments.to_csv(output / "segments.tsv", sep="\t", index=False, float_format="%.4g")
     result.calls.to_csv(output / "calls.tsv", sep="\t", index=False, float_format="%.4g")
     result.genes.to_csv(output / "genes.tsv", sep="\t", index=False, float_format="%.4g")
+    if args.genome is not None:
+        result.arms.to_csv(output / "arms.tsv", sep="\t", index=False, float_format="%.4g")
     sample_table.to_csv(output / "samples.tsv", sep="\t", float_format="%.4g")
     if lod is not None:
         lod.to_csv(output / "lod.tsv", sep="\t", index=False, float_format="%.4g")
@@ -600,11 +633,16 @@ def run_call(args: argparse.Namespace) -> int:
         "offset_prior_df": round(segmentation.offset_prior.df, 3),
         "offset_prior_sd": round(math.sqrt(segmentation.offset_prior.scale), 4),
         "offset_factor_outside_pon": round(segmentation.selection, 3),
+        "alpha_parts": result.alpha_parts,
+        "arms_covered": []
+        if arms is None
+        else arms.table.loc[arms.table["covered"], "arm"].tolist(),
         "breakpoint_penalty": round(segmentation.penalty, 3),
         "pon_members_with_breakpoints": int(
             (segmentation.samples["breakpoints"][pon.samples["in_pon"]] > 0).sum()
         ),
         "calls": len(result.calls),
+        "arm_calls": int((result.calls["source"] == "arm").sum()) if len(result.calls) else 0,
         "samples_with_calls": int((result.samples["calls"] > 0).sum()),
         "pon_members_with_calls": int(
             ((result.samples["calls"] > 0) & result.samples["in_pon"]).sum()

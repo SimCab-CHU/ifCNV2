@@ -1,28 +1,29 @@
-"""Segmentation: runs of consecutive targets that share one log2 ratio.
+"""Segmentation: runs of consecutive targets of one gene that share one log2 ratio.
 
-Each chromosome of each sample is cut into segments by optimal partitioning of
-a penalised Gaussian likelihood (Jackson et al. 2005). The likelihood uses the
-noise model (``ifcnv.noise``), the correlation between neighbouring targets
-and the offsets of genes:
+The targets are grouped in blocks: genes (runs of consecutive targets with the
+same region, read from the target names), and, for targets without a gene,
+runs of targets less than ``block_gap`` bases apart. Each block of each sample
+is cut into segments by optimal partitioning of a penalised Gaussian
+likelihood (Jackson et al. 2005): breakpoints are searched within genes only,
+and a segment never spans two genes. The likelihood uses the noise model
+(``ifcnv.noise``), the correlation between neighbouring targets and the
+offsets of genes:
 
 - The log2 ratio of a sample is its level, plus an offset shared by all the
-  targets of a block (roughly, a gene: targets less than ``block_gap`` bases
-  apart), of standard deviation tau, plus noise. Within a block, the noise is
-  a Gauss-Markov chain: two neighbouring targets correlate at rho, and targets
-  further apart at the product of the rho between them; blocks are
-  independent. The precision matrix of such a chain is tridiagonal, so the
-  generalised least squares statistics of any segment come from cumulative
-  sums.
-- A segment within one block absorbs the offset of its block in its level.
-  A segment that spans several blocks has one level, around which the means
-  of its parts in each block vary by their offsets.
+  targets of a block, of standard deviation tau, plus noise. Within a block,
+  the noise is a Gauss-Markov chain: two neighbouring targets correlate at
+  rho, and targets further apart at the product of the rho between them;
+  blocks are independent. The precision matrix of such a chain is
+  tridiagonal, so the generalised least squares statistics of any segment
+  come from cumulative sums.
+- A segment absorbs the offset of its block in its level.
 - rho is estimated for every pair of neighbours from the z-scores of the PoN
   members, shrunk towards the mean of the pairs at a similar distance
   (empirical Bayes on Fisher's z). The z-scores include the offsets, which
   are taken out, together with the estimate of tau.
 - The penalty of a breakpoint is calibrated by simulation, so that a sample
-  without CNV whose noise follows the model gets at least one breakpoint with
-  probability ``alpha``.
+  without CNV whose noise follows the model gets at least one breakpoint
+  within a gene with probability ``alpha``.
 
 The rationale and the simulations behind the defaults are in
 ``docs/design.md``, section 9.
@@ -43,7 +44,7 @@ from scipy import interpolate, optimize, special, stats
 from ifcnv.config import SegmentConfig
 from ifcnv.noise import NoiseModel
 from ifcnv.normalize import autosomal_mask
-from ifcnv.pon import PonResult, chromosome_blocks
+from ifcnv.pon import PonResult
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ SEGMENT_COLUMNS = (
     "end",
     "first_target",
     "last_target",
+    "gene",
     "targets",
     "n_eff",
     "log2_ratio",
@@ -315,7 +317,7 @@ def effective_targets(rho: np.ndarray) -> float:
     return float(1 + np.sum((1 - rho) / (1 + rho)))
 
 
-# --- statistics of segments along one chromosome --------------------------------
+# --- statistics of segments along a run of targets ------------------------------
 
 
 def pair_matrix(rho: np.ndarray, n: int, columns: int) -> np.ndarray:
@@ -335,7 +337,7 @@ def pair_matrix(rho: np.ndarray, n: int, columns: int) -> np.ndarray:
 
 
 class Chain:
-    """Generalised least squares statistics of the segments of one chromosome.
+    """Generalised least squares statistics of the segments of a run of targets.
 
     The noise of ``x`` (targets in rows, profiles in columns) is a Gauss-Markov
     chain with standard deviations ``sigma`` and correlations ``rho`` between
@@ -516,9 +518,9 @@ def optimal_partition(chain: Chain, penalty: float) -> list[list[tuple[int, int]
     Minimises the sum, over segments, of their residual sum of squares (each
     segment has its own level), plus ``penalty`` and the cut cost of the chain
     at each breakpoint. Segments are independent given the breakpoints. The
-    cost is O(n^2) per chromosome; PELT's pruning (Killick et al. 2012) does
-    not apply, because cutting the chain changes the likelihood of the target
-    after the cut.
+    cost is O(n^2) for n targets (``segment_run`` partitions each gene on its
+    own); PELT's pruning (Killick et al. 2012) does not apply, because cutting
+    the chain changes the likelihood of the target after the cut.
 
     Returns:
         For each column, its segments as (first, last) row positions.
@@ -606,34 +608,31 @@ def null_profiles(
 def calibrate_penalty(
     sigma: np.ndarray,
     rho: np.ndarray,
-    chains: list[slice],
+    blocks: np.ndarray,
     *,
     alpha: float,
     simulations: int,
     seed: int,
-    blocks: np.ndarray | None = None,
-    tau2: np.ndarray | float = 0.0,
 ) -> float:
-    """Penalty with which a profile without CNV gets a breakpoint with
-    probability ``alpha``, estimated on simulated profiles.
+    """Penalty with which a profile without CNV gets a breakpoint within a
+    block with probability ``alpha``, estimated on simulated profiles.
 
-    A profile gets a breakpoint when its critical penalty (the largest of its
-    chromosomes') exceeds the penalty; the penalty is the 1 - alpha quantile of
-    the critical penalties of ``simulations`` profiles, drawn from the model
-    that the segmentation uses (``blocks`` and ``tau2`` included).
+    Breakpoints are searched within blocks only. A profile gets one when the
+    largest critical penalty of its blocks exceeds the penalty; the penalty is
+    the 1 - alpha quantile of those of ``simulations`` profiles, each block
+    drawn from the chain of the model (standard deviations ``sigma``,
+    correlations ``rho`` between each target and the next). The offset of a
+    block does not matter: a segment absorbs the offset of its block.
     """
     rng = np.random.default_rng(seed)
     critical = np.full(simulations, -math.inf)
-    tau2 = np.broadcast_to(np.asarray(tau2, dtype=float), (len(sigma),))
-    for chain_rows in chains:
-        if chain_rows.stop - chain_rows.start < 2:
+    for rows in block_slices(blocks):
+        if rows.stop - rows.start < 2:
             continue
-        sd = sigma[chain_rows]
-        r = rho[chain_rows.start : chain_rows.stop - 1]
-        b = None if blocks is None else blocks[chain_rows]
-        t2 = tau2[chain_rows]
-        profiles = null_profiles(sd, r, simulations, rng, b, np.sqrt(t2))
-        critical = np.maximum(critical, critical_penalties(Chain(profiles, sd, r, b, t2)))
+        sd = sigma[rows]
+        r = rho[rows.start : rows.stop - 1]
+        profiles = null_profiles(sd, r, simulations, rng)
+        critical = np.maximum(critical, critical_penalties(Chain(profiles, sd, r)))
     if not np.isfinite(critical).any():
         return 0.0
     return max(float(np.quantile(critical, 1 - alpha)), 0.0)
@@ -672,6 +671,7 @@ BLOCK_COLUMNS = (
     "end",
     "first_target",
     "last_target",
+    "gene",
     "targets",
     "fitted",
     "members",
@@ -682,11 +682,25 @@ BLOCK_COLUMNS = (
 
 
 def target_blocks(targets: pd.DataFrame, gap: int) -> np.ndarray:
-    """Block of each target: runs of targets on one chromosome, each less than
-    ``gap`` bases from the previous one (roughly, genes)."""
+    """Block of each target: its gene, a run of consecutive targets of one
+    chromosome with the same region (``targets["region"]``); targets without
+    a gene (empty region) form runs of targets each less than ``gap`` bases
+    from the previous one."""
+    if not len(targets):
+        return np.zeros(0, dtype=int)
+    region = targets["region"].astype(str).to_numpy()
     gaps = neighbour_gaps(targets)
-    new = ~np.isfinite(gaps) | (np.nan_to_num(gaps, nan=0.0) >= gap)
-    return np.concatenate([[0], np.cumsum(new)]) if len(targets) else np.zeros(0, dtype=int)
+    same = np.isfinite(gaps) & (region[1:] == region[:-1])
+    close = np.nan_to_num(gaps, nan=np.inf) < gap
+    joined = same & ((region[1:] != "") | close)
+    return np.concatenate([[0], np.cumsum(~joined)])
+
+
+def block_slices(blocks: np.ndarray) -> list[slice]:
+    """Rows of each block, in order."""
+    starts = block_starts(blocks)
+    bounds = [*starts.tolist(), len(blocks)]
+    return [slice(a, b) for a, b in itertools.pairwise(bounds)]
 
 
 def within_block_sd(sd: np.ndarray, offset: np.ndarray | float, floor: float) -> np.ndarray:
@@ -1241,12 +1255,13 @@ class SegmentResult:
 
     Attributes:
         segments: One row per segment, with the columns of ``SEGMENT_COLUMNS``:
-            ``start`` and ``end`` of its first and last targets, ``targets``,
-            ``n_eff`` (independent targets it is worth, given the correlations),
-            ``log2_ratio`` (generalised least squares level), ``se`` (its
-            standard error, offsets of blocks included) and ``t``
-            (log2_ratio / se).
-        samples: One row per sample: ``breakpoints`` and
+            ``start`` and ``end`` of its first and last targets, ``gene`` (the
+            region of its block, empty for targets without a gene),
+            ``targets``, ``n_eff`` (independent targets it is worth, given the
+            correlations), ``log2_ratio`` (generalised least squares level),
+            ``se`` (its standard error, offset of its block included) and
+            ``t`` (log2_ratio / se). Each segment lies within one block.
+        samples: One row per sample: ``breakpoints`` (within genes) and
             ``residual_autocorrelation`` (correlation between the whitened
             residuals of neighbouring targets; near 0 when the correlation
             model fits the sample).
@@ -1259,7 +1274,7 @@ class SegmentResult:
             (:func:`fit_correlation`).
         blocks: Block of each target.
         offsets: One row per block, with the columns of ``BLOCK_COLUMNS``:
-            its first and last targets, ``targets``, ``fitted`` (it entered
+            its first and last targets, ``gene``, ``targets``, ``fitted`` (it entered
             the estimate of the prior), ``members`` (PoN members whose mean
             entered the estimate), ``outliers`` (members left out),
             ``tau_own`` (standard deviation of the offsets from the block
@@ -1271,6 +1286,8 @@ class SegmentResult:
             PoN.
         typical_sd: Standard deviations of the noise within blocks of a
             typical sample, with which the penalty was calibrated.
+        alpha: Probability of a breakpoint in a sample without CNV, which set
+            the penalty.
         penalty: Penalty of a breakpoint (on the scale of -2 log likelihood).
         sigma: Standard deviation of the noise within blocks of each target
             and sample (targets in rows), noise factor included.
@@ -1291,6 +1308,7 @@ class SegmentResult:
     offset_prior: VariancePrior
     selection: float
     typical_sd: np.ndarray
+    alpha: float
     penalty: float
     sigma: np.ndarray
     sample_tau2: np.ndarray
@@ -1320,6 +1338,7 @@ def segment_run(
     factors = noise.factors.to_numpy(dtype=float)
     chrom = targets["chrom"].to_numpy()
     names = targets["name"].to_numpy()
+    regions = targets["region"].astype(str).to_numpy()
     starts = targets["start"].to_numpy()
     ends = targets["end"].to_numpy()
     autosomal = autosomal_mask(targets)
@@ -1373,9 +1392,8 @@ def segment_run(
         else "",
     )
 
-    chains = chromosome_blocks(chrom)
-    # Standard deviations of a typical sample (factor 1): the penalty hardly
-    # depends on a sample's factor, which scales the noise within blocks.
+    # Standard deviations of a typical sample (factor 1): the penalty does not
+    # depend on a sample's factor, which scales the noise within blocks.
     total = np.median(unit[:, in_pon], axis=1)
     undefined = ~np.isfinite(total)
     if undefined.any():
@@ -1384,12 +1402,10 @@ def segment_run(
     penalty = calibrate_penalty(
         typical,
         rho,
-        chains,
+        blocks,
         alpha=config.alpha,
         simulations=config.simulations,
         seed=config.seed,
-        blocks=blocks,
-        tau2=offsets.tau2,
     )
     log.info(
         "Breakpoint penalty %.1f (alpha %g, %d simulated profiles)",
@@ -1403,22 +1419,22 @@ def segment_run(
     bounds = []
     breakpoints = np.zeros(len(samples), dtype=int)
     residual_pairs: list[list[tuple[np.ndarray, np.ndarray]]] = [[] for _ in samples]
-    for chain_rows in chains:
-        x = values[chain_rows]
-        s = sigma[chain_rows]
-        r = sample_rho[chain_rows.start : chain_rows.stop - 1]
+    for block_rows in block_slices(blocks):
+        x = values[block_rows]
+        s = sigma[block_rows]
+        r = sample_rho[block_rows.start : block_rows.stop - 1]
         usable = np.flatnonzero(np.isfinite(x).all(axis=0) & np.isfinite(s).all(axis=0))
         if len(usable) == 0:
             continue
-        t2 = tau2[chain_rows][:, usable]
-        chain = Chain(x[:, usable], s[:, usable], r[:, usable], blocks[chain_rows], t2)
+        t2 = tau2[block_rows][:, usable]
+        chain = Chain(x[:, usable], s[:, usable], r[:, usable], tau2=t2)
         partitions = optimal_partition(chain, penalty)
+        offset = block_rows.start
         for k, column in enumerate(usable):
             segments = partitions[k]
             breakpoints[column] += len(segments) - 1
             for first, last in segments:
                 record, residuals = _segment_record(chain, k, first, last)
-                offset = chain_rows.start
                 record.update(
                     sample=samples[column],
                     chrom=chrom[offset + first],
@@ -1426,13 +1442,24 @@ def segment_run(
                     end=ends[offset + last],
                     first_target=names[offset + first],
                     last_target=names[offset + last],
+                    gene=regions[offset],
                 )
                 rows.append(record)
                 bounds.append((offset + first, offset + last))
                 if len(residuals) > 1:
                     residual_pairs[column].append((residuals[:-1], residuals[1:]))
 
+    # Sample by sample, in genomic order.
     segments = pd.DataFrame(rows, columns=list(SEGMENT_COLUMNS))
+    column_of = {name: i for i, name in enumerate(samples)}
+    order = np.lexsort(
+        (
+            np.array([first for first, _ in bounds], dtype=np.intp),
+            np.array([column_of[name] for name in segments["sample"]], dtype=np.intp),
+        )
+    )
+    segments = segments.iloc[order].reset_index(drop=True)
+    bounds = [bounds[i] for i in order]
     autocorrelation = np.array(
         [_pooled_correlation(pairs, config.clip) for pairs in residual_pairs]
     )
@@ -1442,7 +1469,8 @@ def segment_run(
     ).rename_axis("sample")
     with_breakpoints = int((breakpoints[in_pon] > 0).sum())
     log.info(
-        "Segments: %d breakpoints in %d of %d samples; PoN members with a breakpoint: %d of %d",
+        "Segments: %d breakpoints within genes in %d of %d samples; PoN members with a "
+        "breakpoint: %d of %d",
         int(breakpoints.sum()),
         int((breakpoints > 0).sum()),
         len(samples),
@@ -1461,6 +1489,7 @@ def segment_run(
         offset_prior=offsets.prior,
         selection=offsets.selection,
         typical_sd=typical,
+        alpha=config.alpha,
         penalty=penalty,
         sigma=sigma,
         sample_tau2=np.broadcast_to(tau2, values.shape).copy(),
@@ -1480,6 +1509,7 @@ def _block_table(offsets: OffsetModel, blocks: np.ndarray, targets: pd.DataFrame
             "end": targets["end"].to_numpy()[lasts],
             "first_target": names[starts],
             "last_target": names[lasts],
+            "gene": targets["region"].astype(str).to_numpy()[starts],
             "targets": lasts - starts + 1,
             "fitted": offsets.block_fitted,
             "members": offsets.block_members,

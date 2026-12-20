@@ -117,13 +117,20 @@ def fetch(index: pd.DataFrame, chrom: str, start: int, end: int) -> str:
     return sequence.upper()
 
 
-def main(ref_flat: str, output: str) -> None:
+def main(
+    ref_flat: str,
+    output: str,
+    transcripts: dict[str, str] = TRANSCRIPTS,
+    extra: dict[str, tuple[str, str]] = EXTRA,
+    title: str = "the simulated tumour panel",
+    script: str = "make_tumour_panel.py",
+) -> None:
     with gzip.open(ref_flat, "rt") as handle:
         table = pd.read_csv(handle, sep="\t", header=None, names=COLUMNS)
     table = table[table["chrom"].str.fullmatch(r"chr[0-9XY]+")]
     rows = []
-    for gene, accession in TRANSCRIPTS.items():
-        wanted = [(accession, None)] + ([EXTRA[gene]] if gene in EXTRA else [])
+    for gene, accession in transcripts.items():
+        wanted = [(accession, None)] + ([extra[gene]] if gene in extra else [])
         for tx, label in wanted:
             found = table[(table["gene"] == gene) & (table["tx"] == tx)]
             if len(found) != 1:
@@ -165,9 +172,9 @@ def main(ref_flat: str, output: str) -> None:
     columns = ["chrom", "start", "end", "name", "gene", "exon", "transcript", "strand", "gc"]
     with open(output, "w") as handle:
         handle.write(
-            "# Targets of the simulated tumour panel (hg38): coding exons of the "
-            "reference RefSeq transcripts, +/- 20 bp. Made by make_tumour_panel.py "
-            "from the UCSC refFlat table and the hg38 genome (Illumina iGenomes).\n"
+            f"# Targets of {title} (hg38): coding exons of the reference RefSeq transcripts, "
+            f"+/- 20 bp. Made by {script} from the UCSC refFlat table and the hg38 genome "
+            "(Illumina iGenomes).\n"
         )
         targets[columns].to_csv(handle, sep="\t", index=False, float_format="%.4f")
 

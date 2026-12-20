@@ -316,15 +316,15 @@ def false_calls(out: Path, calls: pd.DataFrame) -> str:
     rows = []
     for condition in DIRECTORIES:
         part = false[false["condition"] == condition]
-        segments = part[part["source"] == "segment"]
+        segments = part[part["source"].isin(["gene", "segment", "arm"])]
         extreme = part["class"].isin(["deep_deletion", "amplification"]).mean()
         rows.append(
             {
                 "Condition": condition,
                 "False PASS calls": len(part),
                 "Single targets": int((part["source"] == "target").sum()),
-                "Segments": len(segments),
-                "Targets of the segments (median, max)": (
+                "Genes or segments": len(segments),
+                "Targets of the genes or segments (median, max)": (
                     f"{segments['targets'].median():.0f}, {segments['targets'].max()}"
                     if len(segments)
                     else "–"
@@ -405,7 +405,7 @@ def large_false_segments(
     large = calls[
         (calls["condition"] == CONDITION)
         & ~calls["true"]
-        & (calls["source"] == "segment")
+        & calls["source"].isin(["gene", "segment", "arm"])
         & (calls["targets"] >= LARGE)
     ]
     if large.empty:

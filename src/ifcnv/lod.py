@@ -7,9 +7,10 @@ same gene and exon; each target alone when its name gives no exon):
 - ``power_del`` and ``power_dup``: the probability that a heterozygous
   deletion or duplication of the exon alone (copy number P - 1 or P + 1, P
   being the normal copy number) is called, through either route of the calls:
-  the single-target test of one of its targets, or a breakpoint of the
-  segmentation on each side of it followed by the test of its level against
-  the baseline of the sample;
+  the single-target test of one of its targets, or the breakpoints that cut
+  it from the rest of its gene (none for a gene of one exon, one for an exon
+  at an end of its gene) followed by the test of its level against the
+  baseline of the sample;
 - ``lod_del`` and ``lod_dup``: the limit of detection, the copy number (mosaic
   or not) called with probability ``lod_level`` (95 % by default): the highest
   below P for deletions, the lowest above P for duplications;
@@ -20,9 +21,11 @@ same gene and exon; each target alone when its name gives no exon):
 
 Nothing is refitted: the probabilities use the noise model, the correlations
 and gene offsets of the segmentation, its penalty, and the thresholds of the
-tests (Bonferroni, degrees of freedom, neutral band) of the run. They are
-approximations: each route is counted alone, and the breakpoints follow a
-noncentral chi-squared distribution with one degree of freedom per breakpoint.
+tests (Bonferroni over the parts of alpha of the run, degrees of freedom,
+neutral band). They are approximations: each route is counted alone, and the
+breakpoints follow a noncentral chi-squared distribution with one degree of
+freedom per breakpoint. The test of the level of an arm is not counted: it
+leaves out the units changed on their own.
 The rationale is in ``docs/design.md``, section 12. Germline profile only.
 """
 
@@ -49,7 +52,7 @@ from ifcnv.call import (
     run_model,
     subtract_ranges,
 )
-from ifcnv.config import ALPHA_PARTS, CallConfig, TargetConfig
+from ifcnv.config import CallConfig, TargetConfig
 from ifcnv.errors import InputError
 from ifcnv.noise import NoiseModel
 from ifcnv.pon import PonResult
@@ -267,7 +270,6 @@ def single_target_terms(
 
 def breakpoint_terms(
     sums: RunSums,
-    tau2: np.ndarray,
     column: int,
     units: Units,
     segment_first: np.ndarray,
@@ -275,16 +277,15 @@ def breakpoint_terms(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Breakpoints that make each exon a segment of its own, in one sample.
 
-    The segment [S, T] of the sample that holds the exon [a, b] is split into
-    [S, a - 1], [a, b] and [b + 1, T]: k = 0, 1 or 2 breakpoints, each with
-    its cut cost (``Chain.cut_cost``). On the profile of a unit shift of the
-    exon alone, without noise, the costs of the three segments are 0 (the
-    chain is cut before each segment), so the gain of -2 log likelihood is the
-    cost of [S, T] on that profile: the residual sum of squares of the part of
-    [S, T] in the block of the exon (the exon against its neighbours, offset
-    cancelled) plus, when [S, T] spans other blocks, the weighted squared mean
-    of that part against theirs (``Chain._part_stats``). A shift d multiplies
-    it by d^2: it is the noncentrality of the gain.
+    The segment [S, T] of the sample that holds the exon [a, b], within the
+    block (gene) of the exon, is split into [S, a - 1], [a, b] and
+    [b + 1, T]: k = 0, 1 or 2 breakpoints, each with its cut cost
+    (``Chain.cut_cost``). On the profile of a unit shift of the exon alone,
+    without noise, the costs of the three segments are 0 (the chain is cut
+    before each segment), so the gain of -2 log likelihood is the cost of
+    [S, T] on that profile: its residual sum of squares (the exon against its
+    neighbours, the offset of the block cancelled). A shift d multiplies it
+    by d^2: it is the noncentrality of the gain.
 
     Returns:
         k (-1 when no segment holds the exon), the sum of the cut costs and
@@ -335,30 +336,8 @@ def breakpoint_terms(
         _, cc = sums.sums(p, q, column)
         cc = cc[:, 0]
         gain = ww - cw**2 / cc
-        multi = found & ((first < sums.block_first[own]) | (last > sums.block_last[own]))
-        if multi.any():
-            weight = _part_weights(sums, tau2, column)
-            bs, bt = block[first[multi]], block[last[multi]]
-            _, cs = sums.sums(first[multi], np.minimum(last[multi], sums.block_last[bs]), column)
-            _, ct = sums.sums(np.maximum(first[multi], sums.block_first[bt]), last[multi], column)
-            ws = cs[:, 0] / (1 + tau2[first[multi], column] * cs[:, 0])
-            wt = ct[:, 0] / (1 + tau2[last[multi], column] * ct[:, 0])
-            between = np.maximum(weight[bt] - weight[bs + 1], 0.0)
-            total = ws + wt + between
-            w_own = cc[multi] / (1 + tau2[a[multi], column] * cc[multi])
-            mean = cw[multi] / cc[multi]
-            gain[multi] += w_own * mean**2 * (1 - w_own / total)
     gain = np.where(found & np.isfinite(gain), np.maximum(gain, 0.0), 0.0)
     return k, cuts, gain
-
-
-def _part_weights(sums: RunSums, tau2: np.ndarray, column: int) -> np.ndarray:
-    """Cumulative weights of whole blocks, cc / (1 + tau2 cc), from 0: the
-    weights of the blocks i..j - 1 sum to out[j] - out[i]."""
-    _, cc = sums.sums(sums.block_first, sums.block_last, column)
-    cc = cc[:, 0]
-    weight = cc / (1 + tau2[sums.block_first, column] * cc)
-    return np.concatenate([[0.0], np.cumsum(np.nan_to_num(weight))])
 
 
 # --- the run ---------------------------------------------------------------------------
@@ -498,6 +477,7 @@ def lod_run(
             baseline=result.baselines[name],
             ploidy=ploidy,
             config=config,
+            parts=result.alpha_parts,
         )
         mine = call_sample == name
         table["call"] = _overlapping_calls(
@@ -540,9 +520,11 @@ def _sample_lod(
     baseline: Ranges,
     ploidy: np.ndarray,
     config: CallConfig,
+    parts: int,
 ) -> pd.DataFrame:
     """The columns of ``LOD_COLUMNS`` computed for one sample (and a list of
-    flags per exon)."""
+    flags per exon); ``parts`` is the number of parts of alpha
+    (:func:`ifcnv.call.alpha_parts`)."""
     n_units = len(units)
     alpha = config.alpha
     order = np.argsort(bounds[:, 0], kind="stable")
@@ -561,15 +543,13 @@ def _sample_lod(
     df_single = sd_df[rows, column]
     tests = max(len(rows), 1)
     q_single = np.maximum(
-        student_quantiles(1 - alpha / (2 * ALPHA_PARTS * tests), df_single),
+        student_quantiles(1 - alpha / (2 * parts * tests), df_single),
         student_quantiles(0.975, df_single),
     )
 
-    # Route 2: breakpoints around the exon, then the test of its level against
-    # the baseline, with Bonferroni over the segments of the sample.
-    k, cuts, noncentrality = breakpoint_terms(
-        sums, segmentation.sample_tau2, column, units, bounds[:, 0], bounds[:, 1]
-    )
+    # Route 2: breakpoints around the exon in its gene, then the test of its
+    # level against the baseline, with Bonferroni over the units of the sample.
+    k, cuts, noncentrality = breakpoint_terms(sums, column, units, bounds[:, 0], bounds[:, 1])
     level = np.full(n_units, np.nan)
     se_level = np.full(n_units, np.nan)
     df_level = np.full(n_units, MAX_DF)
@@ -598,7 +578,7 @@ def _sample_lod(
     k = np.where(missing, -1, k)
     tests_level = n_segments + np.maximum(k, 0)
     q_level = np.maximum(
-        student_quantiles(1 - alpha / (2 * ALPHA_PARTS * tests_level), df_level),
+        student_quantiles(1 - alpha / (2 * parts * tests_level), df_level),
         student_quantiles(0.975, df_level),
     )
     route = _Route(

@@ -10,7 +10,7 @@ import pytest
 from bamfactory import write_fasta
 
 from ifcnv import __version__
-from ifcnv.call import CALL_COLUMNS, GENE_COLUMNS, SAMPLE_COLUMNS, TEST_COLUMNS
+from ifcnv.call import ARM_TEST_COLUMNS, CALL_COLUMNS, GENE_COLUMNS, SAMPLE_COLUMNS, TEST_COLUMNS
 from ifcnv.cli import main
 from ifcnv.counts import RunCounts, write_counts
 from ifcnv.lod import LOD_COLUMNS, SUMMARY_COLUMNS
@@ -136,7 +136,9 @@ def test_call_command(tmp_path, toy_bed):
     assert record["results"]["neighbour_correlation"][0]["distance"] == "all"
     offsets = pd.read_csv(output / "offsets.tsv", sep="\t")
     assert offsets.columns.tolist() == list(BLOCK_COLUMNS)
-    assert offsets["first_target"].tolist() == ["GENE1_T1", "GENE4_T5"]
+    # One block per gene.
+    assert offsets["first_target"].tolist() == ["GENE1_T1", "GENE2_T2", "GENE3_T4", "GENE4_T5"]
+    assert offsets["gene"].tolist() == ["GENE1", "GENE2", "GENE3", "GENE4"]
     assert offsets["targets"].sum() == 5
     assert record["results"]["offset_factor_outside_pon"] >= 1
     assert 0 <= record["results"]["pon_members_with_breakpoints"] <= pon["in_pon"].sum()
@@ -164,6 +166,10 @@ def test_call_command(tmp_path, toy_bed):
     assert "##contig=<ID=chr1,length=" in text
     assert record["parameters"]["call"]["profile"] == "germline"
     assert record["parameters"]["call"]["alpha"] == 0.05
+    assert record["parameters"]["call"]["genome"] is None
+    assert record["results"]["alpha_parts"] == 3
+    assert record["results"]["arms_covered"] == []
+    assert not (output / "arms.tsv").exists()  # no genome build
 
     page = (output / "report.html").read_text(encoding="utf-8")
     data = embedded_data(page)
@@ -209,6 +215,27 @@ def test_call_somatic_profile(tmp_path, toy_bed):
     assert record["inputs"]["purity"]["sha256"]
 
 
+def test_call_with_a_genome_build(tmp_path, toy_bed):
+    matrix = toy_matrix(tmp_path, toy_bed)
+    output = tmp_path / "out"
+    options = ["--profile", "somatic", "--exclude-samples", "^NTC", "--no-vcf", "--no-report"]
+    status = main(
+        ["call", "-c", str(matrix), "-o", str(output), "-q", *options, "--genome", "GRCh38"]
+    )
+    assert status == 0
+    record = json.loads((output / "provenance_call.json").read_text())
+    assert record["parameters"]["call"]["genome"] == "hg38"
+    # The five targets span no arm: alpha keeps three parts.
+    assert record["results"]["arms_covered"] == []
+    assert record["results"]["alpha_parts"] == 3
+    assert record["parameters"]["segment"]["alpha"] == pytest.approx(0.05 / 3)
+    arms = pd.read_csv(output / "arms.tsv", sep="\t")
+    assert arms.columns.tolist() == list(ARM_TEST_COLUMNS)
+    assert arms.empty
+    calls = pd.read_csv(output / "calls.tsv", sep="\t")
+    assert calls.columns.tolist() == list(CALL_COLUMNS)
+
+
 def test_call_without_limits_of_detection(tmp_path, toy_bed):
     matrix = toy_matrix(tmp_path, toy_bed)
     output = tmp_path / "out"
@@ -238,3 +265,11 @@ def test_call_options_are_checked(tmp_path, toy_bed, capsys):
     status = main([*arguments, "--profile", "germline", "--alpha", "0.01", "--simulations", "900"])
     assert status == 1
     assert "use at least 1500" in capsys.readouterr().err
+    # With a genome build, the arms may take a fourth part of alpha.
+    options = ["--profile", "germline", "--alpha", "0.01", "--simulations", "1500"]
+    status = main([*arguments, *options, "--genome", "hg19"])
+    assert status == 1
+    assert "use at least 2000" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*arguments, "--profile", "germline", "--genome", "hg42"])
+    assert "unknown genome 'hg42'" in capsys.readouterr().err

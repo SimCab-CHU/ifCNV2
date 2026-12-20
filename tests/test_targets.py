@@ -77,7 +77,8 @@ def test_read_bed_without_names(tmp_path):
     path.write_text("chr1\t99\t200\nchr1\t300\t400\t.\n")
     targets = read_bed(path)
     assert targets["name"].tolist() == ["chr1:100-200", "chr1:301-400"]
-    assert targets["region"].tolist() == targets["name"].tolist()
+    # No name, no gene.
+    assert targets["region"].tolist() == ["", ""]
 
 
 def test_read_gzipped_bed(tmp_path):
