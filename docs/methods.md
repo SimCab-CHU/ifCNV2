@@ -886,11 +886,12 @@ $$\hat\delta = \frac{e_i' M x}{e_i' M e_i}, \qquad \mathrm{Var}(\hat\delta) = \f
   distribution gave 8 to 21 % of the samples without CNV a false
   single-target call, against at most α/3 = 1.7 % with Student's *t* (D§10).
 - **Why not an Isolation Forest.** An Isolation Forest per sample,
-  calibrated to the same error rate, found fewer changes than this test:
-  0.37 against 0.46 of the changes at 4 standard deviations, 0.67 against
-  0.82 at 5. A forest fitted on a whole run cannot be calibrated: its score
-  saturates at 0.758 from |*z*| = 3.5 to 12
-  (`benchmarks/single_target_forest.py`, D§10).
+  calibrated to the same error rate, found fewer changes than this test,
+  with the settings of ifCNV 0.2 (100 trees of 256 targets) as with 500
+  trees of all the targets: 0.37 to 0.38 against 0.46 of the changes at 4
+  standard deviations, 0.65 to 0.67 against 0.82 at 5. A forest fitted on a
+  whole run cannot be calibrated: its score saturates at 0.758 from
+  |*z*| = 3.5 to 12 (`benchmarks/single_target_forest.py`, D§10).
 
 ### 9.7 States
 
@@ -1244,7 +1245,7 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
 | `call --max-noise-factor` | 2 | 9.9 |
 | `call --recurrent-samples` | 3 | 9.9 |
 | `call --annotation` | none | 9.8 |
-| `call --vcf`, `--report` | on | 9.10, 10 |
+| `call --vcf`, `--report` (`--no-vcf`, `--no-report` to skip) | on | 9.10, 10 |
 
 **Internal constants.**
 
