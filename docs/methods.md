@@ -1185,7 +1185,7 @@ level test before the noise of the targets is even added.
 
 ## 12. Simulation studies
 
-All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10 and D§12.
+All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10, D§12 and D§13.
 
 | Script | Design | Main results |
 |---|---|---|
@@ -1197,6 +1197,7 @@ All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10 and
 | `single_target_forest.py` | *z*-test against Isolation Forests, same error rate | Section 9.6 |
 | `single_target_tail.py` | Runs of 24 samples without CNV on the panels above, τ ∈ {0, 0.07, 0.15}; 10 runs per τ | Prior degrees of freedom *d*<sub>0</sub>: 7-16 at τ = 0, 22-94 at τ = 0.15; single-target *p* < 10<sup>−4</sup>: 1.3-2.3 × expected at τ ≤ 0.07, 3.4-5.6 × at τ = 0.15; 0.7-1.8 × with the target's own degrees of freedom |
 | `lod_simulation.py` | Runs of 24 samples: 6 chromosomes × 4 genes × 10 exons of 1 or 3 targets; Gaussian noise (SD 0.15 or 0.25, correlation 0.6 between neighbours, τ = 0.04); per run, 4 one-copy CNVs of one exon (all losses or all gains) against the same run without CNV; 40 runs per exon size, noise and change (1,280 exons) | Mean predicted power within 0.03 of the fraction detected; predicted ≥ 0.95: 98.2 % detected (341 exons); too steep near the single-target threshold (0.92 predicted, 0.80 detected between 0.9 and 0.95); PoN members whose CNV made a target keep its own variance: 57 % detected, 56 % predicted (286 exons); no exon with a missed CNV `negative` (569: 382 `suggestive`, 185 `low_power`, 2 `ambiguous`) |
+| `tumour_panel_simulation.py` | `ifcnv call --profile somatic` on runs of 24 tumour samples: 30 cancer genes, one target per coding exon (438 targets, hg38); Poisson-lognormal counts with the noise of the example run (σ 0.237, ρ 0.64, τ 0.072; 3 samples per run with a noise factor of 2-3; a GC curve per sample); 13 events, each in one sample (homozygous deletions of CDKN2A and of MTAP-CDKN2A-CDKN2B; amplifications of EGFR at 10 copies, with or without EGFRvIII, of MET at 6 and of ERBB2 in half of the tumour cells; deletions of 2 exons of BRCA2 and gains of 1 exon of LDLR, germline or somatic; gain of chromosome 7; losses of 3p and PTEN); purities 0.20-0.70, given as none, as a pathologist's estimate or exact; ifCNV 0.2 on the same counts; 100 runs at this noise and 100 at half of it | Table 5. False `PASS` calls: 0.059 per sample (ifCNV 0.2: 0.019); with a purity, 79-89 % of them are classed `deep_deletion` or `amplification`. Germline changes get somatic classes: with the exact purity, all the BRCA2 deletions found are `deep_deletion` and all the LDLR gains `amplification` |
 
 **Table 4.** CNVs found (a call of the right type with a reciprocal
 overlap of at least 50 %), all offset scenarios and run sizes (*n* = 12, 24,
@@ -1210,6 +1211,41 @@ overlap of at least 50 %), all offset scenarios and run sizes (*n* = 12, 24,
 | 5 targets | 0.97 | 0.95 | 0.63 | 0.49 |
 | 10 targets | 0.98 | 0.97 | 0.77 | 0.64 |
 | Whole gene | 0.95 | 0.90 | 0.72 | 0.64 |
+
+
+**Table 5.** Changes found in the simulated tumour panel (`PASS` calls of
+the right direction over at least half of the change; 100 runs of 24
+samples; D§13). Half noise: target noise and gene offsets halved; where
+they differ, without / with the pathologist's purity.
+
+| Change | Targets | ifCNV 2 | ifCNV 0.2 | ifCNV 2, half noise | ifCNV 0.2, half noise |
+|---|---|---|---|---|---|
+| CDKN2A homozygous deletion | 4 | 0.34 | 0.18 | 0.77 | 0.37 |
+| MTAP, CDKN2A, CDKN2B homozygous deletion | 14 | 0.72 | 0.22 | 0.85 | 0.43 |
+| EGFR amplification, 10 copies | 28 | 0.88 | 0.61 | 0.86 | 0.82 |
+| EGFR amplification with EGFRvIII | 28 | 0.87 | 0.47 | 0.89 / 0.88 | 0.78 |
+| MET amplification, 6 copies | 20 | 0.60 | 0.33 | 0.88 | 0.53 |
+| ERBB2 amplification, subclonal | 27 | 0.38 | 0.14 | 0.73 / 0.77 | 0.39 |
+| Chromosome 7 gain | 66 | 0.34 | 0 | 0.61 / 0.75 | 0 |
+| 3p loss | 14 | 0.08 | 0.02 | 0.42 / 0.45 | 0.05 |
+| PTEN heterozygous deletion | 9 | 0.04 | 0.03 | 0.28 / 0.31 | 0.06 |
+| BRCA2 deletion of 2 exons, somatic | 2 | 0.01 | 0 | 0.20 | 0 |
+| LDLR gain of 1 exon, somatic | 1 | 0 | 0 | 0.07 | 0 |
+| BRCA2 deletion of 2 exons, germline | 2 | 0.43 | 0 | 0.85 | 0 |
+| LDLR gain of 1 exon, germline | 1 | 0.09 | 0 | 0.71 | 0 |
+
+At this noise, the three ways of giving the purity find the same changes:
+purity enters neither the segmentation nor the tests, only the copy number
+and the class. With the pathologist's purity (the purity plus an error of
+SD 0.30, rounded to 10 %, which reproduces the errors measured by Smits *et
+al.* 2014), 88-100 % of the homozygous deletions and amplifications found
+get their class, against 38-100 % without purity. Some misses come from
+the segmentation rather than from the noise: a focal change left in a
+longer segment is diluted. Above a purity of 0.54, in samples without
+raised noise, the deletion of CDKN2A is missed in 6 runs of 31, each time
+left in the segment of chromosome 9; MET shares a segment with other genes
+of chromosome 7 in 47 runs of 100, and is then found in 17 % of them,
+against 98 % otherwise.
 
 The full pipeline takes about 2.3 s for a simulated run of 48 samples and
 599 targets, without the limits of detection. It takes about 380 s for 48
@@ -1384,10 +1420,29 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
   - Without allelic data, it gives no absolute copy number and no
     copy-neutral loss of heterozygosity (Li and Xie 2014; Shen and Seshan
     2016).
-  - Purity is taken as exact.
+  - Purity is taken as exact. A pathologist's estimate is off by 2.0
+    classes of 10 % on average (Smits *et al.* 2014), and the copies above
+    2 of a change are then multiplied by the ratio of the true purity to
+    its estimate (D§13).
   - A subclonal change behaves like a clonal one at lower purity.
+  - Every change is corrected for purity as if it were somatic. A germline
+    deletion of one copy is classed `deep_deletion` at any purity below
+    0.94 (0 copies at 0.5 or less), and a germline gain of one copy
+    `amplification` below 0.80 (D§13).
+  - The correction divides chance deviations by the purity: in the
+    simulated tumour panel, at the noise of the example run, 79-89 % of
+    the false calls are classed `deep_deletion` or `amplification` when a
+    purity is given (D§13).
+  - `recurrent` filters a change carried by 3 samples of a run, which in a
+    run of one tumour type can be a frequent somatic change: EGFR is
+    amplified in 30 % of glioblastomas (Lee *et al.* 2019).
   - Neoplastic cell content and coverage also set the accuracy of CNV
     detection in FFPE tumours (Goris *et al.* 2026).
+- **Focal changes inside a longer segment.** The segments are tested, not
+  the genes. A short change that the segmentation does not cut out is
+  diluted in its segment: in the simulated tumour panel, CDKN2A deleted on
+  both copies at a purity above 0.54 was missed in 6 runs of 31, with gene
+  levels at *t* = −3.3 to −6.2 (D§13).
 - **GC.** The GC content of the target is a proxy for that of the fragment.
 - **Mappability.** No mappability filter beyond MAPQ; targets in duplicated
   regions lose reads and are caught by the count filter.
@@ -1422,13 +1477,31 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
    degrees of freedom (D§10).
 6. Check the DOI of Jackson *et al.* (2005): the one recorded here could not
    be verified from this environment.
-7. Remove from the Methods what goes to Supplementary material (most of
-   sections 11 and 12).
+7. A fourth family of tests, on the levels of the genes, which are fixed
+   before the data are seen (Jewell *et al.* 2022): in the simulated tumour
+   panel, with Bonferroni over 30 genes at α/4, it would find CDKN2A in
+   55 % of the runs instead of 34 %, MET in 78 % instead of 60 % and ERBB2
+   in 56 % instead of 38 %, for 0.007 false gene calls per sample (D§13).
+8. Somatic profile: flag the deletions whose level is below log2(1 − *p*),
+   which the tumour cells alone cannot give (a germline deletion, or a
+   purity under-estimated); decide whether `recurrent` stays a filter.
+9. Check the transcripts of the simulated tumour panel against a MANE
+   release (Morales *et al.* 2022).
+10. Remove from the Methods what goes to Supplementary material (most of
+    sections 11 and 12).
 
 ## 18. References
 
 Verified in PubMed unless marked otherwise.
 
+- Aitchison J, Ho CH. The multivariate Poisson-log normal distribution.
+  *Biometrika* 1989;76:643-653.
+  [doi:10.1093/biomet/76.4.643](https://doi.org/10.1093/biomet/76.4.643)
+  (not in PubMed)
+- Aldea M, Lenahan SM, Locquet M-A *et al.* MTAP loss is frequent in
+  oncogene-driven NSCLC and may confer sensitivity to combined PRMT5
+  inhibitors and targeted therapies. *Ann Oncol* 2026;37:946-959.
+  [doi:10.1016/j.annonc.2026.03.001](https://doi.org/10.1016/j.annonc.2026.03.001)
 - Altman DG, Bland JM. Diagnostic tests 2: predictive values. *BMJ*
   1994;309:102. [doi:10.1136/bmj.309.6947.102](https://doi.org/10.1136/bmj.309.6947.102)
 - Anders S, Huber W. Differential expression analysis for sequence count
@@ -1452,6 +1525,9 @@ Verified in PubMed unless marked otherwise.
 - Bonfield JK, Marshall J, Danecek P *et al.* HTSlib: C library for
   reading/writing high-throughput sequencing data. *GigaScience*
   2021;10:giab007. [doi:10.1093/gigascience/giab007](https://doi.org/10.1093/gigascience/giab007)
+- Brownhill SC, Taylor C, Burchill SA. Chromosome 9p21 gene copy number and
+  prognostic significance of p16 in ESFT. *Br J Cancer* 2007;96:1914-1923.
+  [doi:10.1038/sj.bjc.6603819](https://doi.org/10.1038/sj.bjc.6603819)
 - Cabello-Aguilar S *et al.* ifCNV: a novel isolation-forest-based package
   to detect copy-number variations from various targeted NGS datasets. *Mol
   Ther Nucleic Acids* 2022;30:174-183. [doi:10.1016/j.omtn.2022.09.009](https://doi.org/10.1016/j.omtn.2022.09.009)
@@ -1493,6 +1569,9 @@ Verified in PubMed unless marked otherwise.
   deduced from a small sample. *Metron* 1921;1:3-32.
   <https://digital.library.adelaide.edu.au/dspace/handle/2440/15169> (not in
   PubMed)
+- Gan HK, Cvrljevic AN, Johns TG. The epidermal growth factor receptor
+  variant III (EGFRvIII): where wild things are altered. *FEBS J*
+  2013;280:5350-5370. [doi:10.1111/febs.12393](https://doi.org/10.1111/febs.12393)
 - Goris H, Siozopoulou V, van Kempen LC *et al.* Crucial parameters for
   precise copy number variation detection in formalin-fixed
   paraffin-embedded solid cancer samples. *Mol Oncol* 2026;20:1270-1283.
@@ -1500,6 +1579,10 @@ Verified in PubMed unless marked otherwise.
 - Harville DA. Maximum likelihood approaches to variance component
   estimation and to related problems. *J Am Stat Assoc* 1977;72:320-338.
   [doi:10.1080/01621459.1977.10480998](https://doi.org/10.1080/01621459.1977.10480998)
+  (not in PubMed)
+- Illumina iGenomes, *Homo sapiens* UCSC hg38 (RefSeq table `refFlat.txt.gz`
+  and `genome.fa`, copies of 2017).
+  <https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/UCSC/hg38/>
   (not in PubMed)
 - Jackson B, Scargle JD, Barnes D *et al.* An algorithm for optimal
   partitioning of data on an interval. *IEEE Signal Process Lett*
@@ -1518,6 +1601,10 @@ Verified in PubMed unless marked otherwise.
   [doi:10.1186/gb-2014-15-2-r29](https://doi.org/10.1186/gb-2014-15-2-r29)
   (squared coefficient of variation 1/λ + φ and standard deviation of log
   counts: read in the full text, PMC4053721)
+- Lee M, Kang SY, Suh YL. Genetic alterations of epidermal growth factor
+  receptor in glioblastoma: the usefulness of immunohistochemistry. *Appl
+  Immunohistochem Mol Morphol* 2019;27:589-598.
+  [doi:10.1097/PAI.0000000000000669](https://doi.org/10.1097/PAI.0000000000000669)
 - Li H, Handsaker B, Wysoker A *et al.* The Sequence Alignment/Map format
   and SAMtools. *Bioinformatics* 2009;25:2078-2079.
   [doi:10.1093/bioinformatics/btp352](https://doi.org/10.1093/bioinformatics/btp352)
@@ -1538,6 +1625,10 @@ Verified in PubMed unless marked otherwise.
 - McCarthy DJ, Chen Y, Smyth GK. Differential expression analysis of
   multifactor RNA-Seq experiments with respect to biological variation.
   *Nucleic Acids Res* 2012;40:4288-4297. [doi:10.1093/nar/gks042](https://doi.org/10.1093/nar/gks042)
+- Morales J, Pujar S, Loveland JE *et al.* A joint NCBI and EMBL-EBI
+  transcript set for clinical genomics and research. *Nature*
+  2022;604:310-315.
+  [doi:10.1038/s41586-022-04558-8](https://doi.org/10.1038/s41586-022-04558-8)
 - Olshen AB, Venkatraman ES, Lucito R, Wigler M. Circular binary
   segmentation for the analysis of array-based DNA copy number data.
   *Biostatistics* 2004;5:557-572. [doi:10.1093/biostatistics/kxh008](https://doi.org/10.1093/biostatistics/kxh008)
@@ -1580,12 +1671,19 @@ Verified in PubMed unless marked otherwise.
   a change in one element of a given matrix. *Ann Math Stat*
   1950;21:124-127. [doi:10.1214/aoms/1177729893](https://doi.org/10.1214/aoms/1177729893)
   (not in PubMed)
+- Smits AJJ, Kummer JA, de Bruin PC *et al.* The estimation of tumor cell
+  percentage for molecular testing by pathologists is not accurate. *Mod
+  Pathol* 2014;27:168-174.
+  [doi:10.1038/modpathol.2013.134](https://doi.org/10.1038/modpathol.2013.134)
 - Smyth GK. Linear models and empirical Bayes methods for assessing
   differential expression in microarray experiments. *Stat Appl Genet Mol
   Biol* 2004;3:Article3. [doi:10.2202/1544-6115.1027](https://doi.org/10.2202/1544-6115.1027)
 - Talevich E, Shain AH, Botton T, Bastian BC. CNVkit: genome-wide copy
   number detection and visualization from targeted DNA sequencing. *PLoS
   Comput Biol* 2016;12:e1004873. [doi:10.1371/journal.pcbi.1004873](https://doi.org/10.1371/journal.pcbi.1004873)
+- Taylor AM, Shih J, Ha G *et al.* Genomic and functional approaches to
+  understanding cancer aneuploidy. *Cancer Cell* 2018;33:676-689.e3.
+  [doi:10.1016/j.ccell.2018.03.007](https://doi.org/10.1016/j.ccell.2018.03.007)
 - Tester DJ, Cronk LB, Carr JL *et al.* Allelic dropout in long QT syndrome
   genetic testing: a possible mechanism underlying false-negative results.
   *Heart Rhythm* 2006;3:815-821. [doi:10.1016/j.hrthm.2006.03.016](https://doi.org/10.1016/j.hrthm.2006.03.016)

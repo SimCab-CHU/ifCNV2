@@ -1769,6 +1769,378 @@ replicates of each exon size, noise and change: 1,280 exons.
 - Germline profile only. In the somatic profile, the limit would be a
   minimum purity per state; it is not implemented yet.
 
+## 13. Simulated tumour panel (somatic profile)
+
+`benchmarks/tumour_panel_simulation.py` tests the somatic profile on a
+simulated panel of 30 cancer genes with one target per coding exon. Each run
+has 24 tumour samples with known copy-number changes. `ifcnv call --profile
+somatic` is run on each run three times: without purity, with a purity
+estimated as a pathologist would, and with the exact purity (a ceiling, not
+a use case). ifCNV 0.2 [1] is run on the same counts.
+
+### Panel
+
+- 30 genes on 14 chromosomes: NRAS, ALK, IDH1, CTNNB1, PIK3CA, FGFR3, KIT,
+  PDGFRA, BRAF, EGFR, MET, FGFR1, MYC, CDKN2A, CDKN2B, MTAP, FGFR2, PTEN,
+  CCND1, CDK4, KRAS, MDM2, BRCA2, RB1, BRCA1, ERBB2, TP53, SMAD4, LDLR and
+  STK11.
+- One target per coding exon of a reference RefSeq transcript per gene,
+  padded by 20 bp on each side; exons are numbered from the 5' end of the
+  transcript. CDKN2A also gets the first exon of ARF (exon 1β, NM_058195),
+  so that a deletion of the whole gene covers both of its products. The
+  transcripts are meant to be MANE Select [54]; they have not been checked
+  against a MANE release.
+- 438 targets: 109 to 273 bp (10th to 90th centiles; median 170), up to
+  4,972 bp (exon 11 of BRCA2); GC 0.35 to 0.63 (10th to 90th centiles),
+  from 0.22 to 0.77.
+- `benchmarks/data/make_tumour_panel.py` made
+  `benchmarks/data/tumour_panel_hg38.tsv` from the UCSC RefSeq table and
+  the sequence of hg38, as copied by Illumina iGenomes [55]. It needs the
+  network; the benchmark only reads the table.
+- In 9p21, MTAP ends 106 kb before CDKN2A, and CDKN2B starts 12 kb after
+  it: with the 100 kb rule of section 9, MTAP is one block and CDKN2A with
+  CDKN2B another. The exons of CDKN2A and CDKN2B are rich in GC (0.68 to
+  0.74, except exon 3 of CDKN2A, 0.50).
+- MTAP, CDKN2A and CDKN2B are the only genes of the panel on chromosome 9,
+  and BRAF, EGFR and MET the only ones on chromosome 7: for the panel, a
+  change of all three is a change of the whole chromosome.
+
+### Counts
+
+The count of target *t* in sample *j* is Poisson with mean
+D_j w_t 2^(s_tj) R_tj / Σ_t w_t (a Poisson-lognormal model [53]):
+
+- D_j, the reads of the sample: lognormal, 5,253 reads per target (median)
+  and a coefficient of variation of 1.03 between samples;
+- w_t = (length_t + 150) e^(ε_t), ε_t ~ N(0, 0.65²): the capture
+  efficiency of the target;
+- s_tj = k_j (o_gj + σ_t u_tj) + b_j(gc_t), in log2 units:
+  - o_gj ~ N(0, τ_g²), the offset of gene g in sample j, with τ_g
+    lognormal (median 0.072, log-SD 0.4);
+  - u_tj a Gaussian AR(1) series of unit variance along the targets of a
+    gene, with a correlation of 0.64 between neighbours;
+  - σ_t, the noise of the target: lognormal (median 0.237, log-SD 0.29);
+  - k_j, the noise factor: e^(N(0, 0.1²)) for 21 samples, and between 2
+    and 3 (uniform) for 3 samples of each run;
+  - b_j(gc) = −c_j (gc − m_j)², c_j ~ U(1, 6), m_j ~ U(0.40, 0.55): a
+    unimodal GC curve that differs between samples [19];
+- R_tj = ((1 − p_j) C_normal + p_j C_tumour) / 2, the ratio set by the copy
+  numbers of the normal and tumour cells and the purity p_j.
+
+These values were measured on the example run of ifCNV 0.2 (sections 8 and
+9). On the first simulated run, ifCNV 2 estimates a target noise of 0.256
+(median), against 0.255 simulated: the noise of a target across samples
+includes the offset of its gene, √(σ_t² + τ_g²) (σ_t alone: 0.233). It
+estimates noise factors of 0.88 to 1.77 (10th to 90th centiles; 0.84 to
+3.08 in the example run) and a correlation of 0.57 between neighbouring
+targets of a gene, net of the gene offsets (0.64 simulated; 0.57 over the
+100 runs). The PoN has 16 members (13 to 18 over the 100 runs).
+`--fasta` is given a genome of N in which each target holds random bases
+with its GC, at its coordinates, so that ifCNV 2 corrects GC as it would on
+hg38.
+
+`--noise-scale 0.5` halves σ_t and τ_g; the noise factors and the GC curves
+stay as they are.
+
+### Purity
+
+The 24 purities of a run are evenly spaced from 0.20 to 0.70 and shuffled.
+
+| Condition | `--purity` |
+|---|---|
+| No purity | not given: ifCNV 2 takes a purity of 1 |
+| Pathologist | purity + N(0, 0.30²), rounded to 10 %, kept within 10-90 % |
+| Exact | the simulated purity |
+
+Nine pathologists estimated the tumour cell percentage of 47 lung tumours in
+classes of 0-5 %, 6-10 %, 11-20 % and so on: the mean absolute deviation from
+the count was 2.0 classes, and 33 % of the estimates were off by at least 3
+classes [56]. An SD of 0.30 gives the same on these purities: 2.0 classes and
+33 % (0.25 gives 1.8 and 26 %).
+
+### Events
+
+Thirteen events, each in its own sample of each run, so that 11 samples
+carry none:
+
+| Event | Origin | Copies in the cells that carry it | Targets |
+|---|---|---|---|
+| CDKN2A homozygous deletion | somatic | 0 | 4 |
+| MTAP, CDKN2A and CDKN2B homozygous deletion | somatic | 0 | 14 |
+| EGFR amplification | somatic | 10 | 28 |
+| MET amplification | somatic | 6 | 20 |
+| BRCA2 deletion of 2 consecutive exons | germline | 1 | 2 |
+| BRCA2 deletion of 2 consecutive exons | somatic | 1 | 2 |
+| LDLR gain of 1 exon | germline | 3 | 1 |
+| LDLR gain of 1 exon | somatic | 3 | 1 |
+| EGFR amplification with EGFRvIII | somatic | 10; exons 2 to 7: 4 | 28 |
+| Chromosome 7 gain | somatic | 3 | 66 (BRAF, EGFR, MET) |
+| 3p loss | somatic | 1 | 14 (CTNNB1) |
+| ERBB2 amplification, subclonal | somatic | 8, in half of the tumour cells | 27 |
+| PTEN heterozygous deletion | somatic | 1 | 9 |
+
+- The exons of BRCA2 and LDLR are drawn at each run.
+- 9p21: CDKN2A can be deleted without MTAP, and MTAP is often co-deleted.
+  In Ewing sarcomas, CDKN2A was deleted on both copies in 4 of 42 tumours,
+  with MTAP in 3 [57]. MTAP is lost on both copies in about 15 % of
+  cancers, and with CDKN2A in 98 % of the MTAP-lost non-small-cell lung
+  cancers [58].
+- EGFRvIII deletes exons 2 to 7 and is frequent in tumours with an EGFR
+  amplification [59].
+- Changes of whole chromosomes or arms are found in most cancers, and the
+  loss of 3p in squamous cancers [60]. CTNNB1 is the only gene of the panel
+  on 3p.
+- Germline changes are in every cell; somatic ones in the tumour cells only.
+- In a sample of purity p, a somatic change to C copies has the level
+  log2(1 + p(C − 2)/2), with C = 5 on average for ERBB2:
+
+| Change | p = 0.20 | p = 0.45 | p = 0.70 |
+|---|---|---|---|
+| Homozygous deletion | −0.32 | −0.86 | −1.74 |
+| EGFR, 10 copies | 0.85 | 1.49 | 1.93 |
+| MET, 6 copies | 0.49 | 0.93 | 1.26 |
+| ERBB2, subclonal | 0.38 | 0.74 | 1.04 |
+| Loss of one copy | −0.15 | −0.37 | −0.62 |
+| Gain of one copy | 0.14 | 0.29 | 0.43 |
+
+  Germline changes are at −1 and +0.58 whatever the purity.
+
+### Scoring
+
+- A true change is a run of consecutive targets changed in one direction.
+  EGFR with EGFRvIII is one change of 28 gained targets.
+- A change is found when `PASS` calls (calls without a flag that becomes a
+  VCF filter) of its direction, in its sample, cover at least half of its
+  targets. Its class and copy number are those of the call that covers most
+  of it.
+- A `PASS` call that covers no true change of its direction is a false call.
+- ifCNV 0.2 reports genes: its call covers every target of the gene, and a
+  ratio above 1 is a gain. It is imported from its source, with its
+  plotting modules (plotly, pybedtools), which its detection does not use,
+  replaced by empty modules, and `np.in1d`, removed from recent NumPy,
+  mapped to `np.isin`. It runs with the defaults of its command line:
+  contamination `auto` for samples, 0.05 for targets, score threshold 10,
+  mode `fast`.
+- 100 runs at the calibrated noise and 100 at half of it, seed 1.
+
+### Results
+
+Changes found (`PASS`), over 100 runs. At the calibrated noise, the three
+purity conditions find the same changes. At half noise, they differ by the
+neutral band of the classes (below).
+
+| Event | Targets | ifCNV 2 | by purity: 0.20-0.37, 0.37-0.54, 0.54-0.70 | ifCNV 0.2 | ifCNV 2, half noise, without / with the pathologist's purity | ifCNV 0.2, half noise |
+|---|---|---|---|---|---|---|
+| CDKN2A homozygous deletion | 4 | 34 % | 4, 19, 72 % | 18 % | 77 % | 37 % |
+| MTAP, CDKN2A, CDKN2B homozygous deletion | 14 | 72 % | 41, 86, 88 % | 22 % | 85 % | 43 % |
+| EGFR amplification | 28 | 88 % | 82, 92, 91 % | 61 % | 86 % | 82 % |
+| MET amplification | 20 | 60 % | 25, 71, 82 % | 33 % | 88 % | 53 % |
+| BRCA2 deletion, germline | 2 | 43 % | 50, 40, 38 % | 0 % | 85 % | 0 % |
+| BRCA2 deletion, somatic | 2 | 1 % | 0, 0, 2 % | 0 % | 20 % | 0 % |
+| LDLR gain, germline | 1 | 9 % | 11, 6, 10 % | 0 % | 71 % | 0 % |
+| LDLR gain, somatic | 1 | 0 % | 0, 0, 0 % | 0 % | 7 % | 0 % |
+| EGFR amplification with EGFRvIII | 28 | 87 % | 84, 91, 86 % | 47 % | 89 / 88 % | 78 % |
+| Chromosome 7 gain | 66 | 34 % | 9, 30, 72 % | 0 % | 61 / 75 % | 0 % |
+| 3p loss | 14 | 8 % | 3, 0, 20 % | 2 % | 42 / 45 % | 5 % |
+| ERBB2 amplification, subclonal | 27 | 38 % | 10, 26, 69 % | 14 % | 73 / 77 % | 39 % |
+| PTEN heterozygous deletion | 9 | 4 % | 0, 6, 7 % | 3 % | 28 / 31 % | 6 % |
+
+Class of the changes found, at the calibrated noise (number found in
+brackets; germline changes: loss for one copy, gain for three):
+
+| Event | True class | Without purity | Pathologist | Exact |
+|---|---|---|---|---|
+| CDKN2A homozygous deletion | deep_deletion | 71 % (34) | 91 % | 97 % |
+| MTAP, CDKN2A, CDKN2B homozygous deletion | deep_deletion | 38 % (72) | 88 % | 100 % |
+| EGFR amplification | amplification | 100 % (88) | 100 % | 100 % |
+| MET amplification | amplification | 92 % (60) | 98 % | 98 % |
+| Chromosome 7 gain | gain | 100 % (34) | 56 % | 79 % |
+| ERBB2 amplification, subclonal | amplification | 63 % (38) | 89 % | 84 % |
+| BRCA2 deletion, germline | loss | 67 % (43) | 7 % | 0 % |
+| LDLR gain, germline | gain | 22 % (9) | 0 % | 0 % |
+
+Median absolute error of the copy number, at the calibrated noise (true
+copy number of the tumour cells):
+
+| Event | True | Without purity | Pathologist | Exact |
+|---|---|---|---|---|
+| Homozygous deletions | 0 | 0.78-0.99 | 0.06-0.14 | 0.00-0.01 |
+| EGFR amplification | 10 | 4.46 | 3.40 | 0.80 |
+| MET amplification | 6 | 1.98 | 1.43 | 0.50 |
+| ERBB2 amplification, subclonal | 5 | 1.48 | 1.07 | 0.62 |
+| Chromosome 7 gain | 3 | 0.44 | 0.38 | 0.14 |
+
+False `PASS` calls per sample (all 24 samples of each run):
+
+| | ifCNV 2, without purity | ifCNV 2, pathologist | ifCNV 2, exact | ifCNV 0.2 |
+|---|---|---|---|---|
+| Calibrated noise | 0.059 | 0.059 | 0.059 | 0.019 |
+| Half noise | 0.048 | 0.055 | 0.056 | 0.007 |
+| Classed `deep_deletion` or `amplification`, calibrated noise | 34 % | 79 % | 89 % | |
+| Classed `deep_deletion` or `amplification`, half noise | 9 % | 61 % | 64 % | |
+
+A run takes about 2.7 s with ifCNV 2 and 1.1 s with ifCNV 0.2 (median, one CPU).
+
+### What the simulation shows
+
+**Detection follows the shift of the level.** The purity sets the shift of
+a somatic change, and the noise sets what can be seen of it.
+
+- EGFR at 10 copies fell in a sample without raised noise in 87 runs, and
+  was found in 86 (the 87th was flagged `recurrent`). In the 13 runs where
+  it fell in one of the 3 noisy samples, it was found in 2: the others were
+  flagged `noisy` or missed. MET at 6 copies was found in 60 of its 87
+  samples without raised noise.
+- A homozygous deletion at a purity of 0.20 shifts the level by −0.32, as
+  a loss of one copy at a purity of 0.40. In 4 targets (CDKN2A alone), it is
+  found in 4 % of the runs below a purity of 0.37 and 72 % above 0.54; in
+  14 targets (with MTAP and CDKN2B), in 41 % and 88 %.
+- Somatic changes of one copy over 1 to 14 targets are found in 0 to 8 %
+  of the runs at the calibrated noise, and in 7 to 45 % at half noise; the
+  gain of chromosome 7 (66 targets) in 34 %, and 61 to 76 % at half noise.
+  Germline changes, at −1 and +0.58, are found in 43 % (BRCA2, two exons)
+  and 9 % (LDLR, one exon), and in 85 % and 71 % at half noise.
+
+**Purity changes the class and the copy number, not the calls.** Purity
+enters neither the segmentation nor the tests: the same segments and levels
+are tested in the three conditions. It converts the level into the copy
+number of the tumour cells and its class.
+
+- Without purity, the copy number is that of the mixture: EGFR at 10 copies
+  is reported at a median of 5.5 copies (median error 4.46), and 38 % of the
+  9p21 deletions are classed `deep_deletion`.
+- With the pathologist's purity, 88 to 100 % of the homozygous deletions
+  and amplifications get their class. The copies above 2 of a change are
+  multiplied by p/p̂, the ratio of the true purity to its estimate: the
+  copy number of a somatic change is 2 + p(C − 2)/p̂ (median error 3.40 for
+  EGFR).
+- The class of a change of one copy at low purity is the least reliable: a
+  gain of chromosome 7 at a purity of 0.30 estimated at 0.10 becomes an
+  amplification. With the pathologist's purity, 56 % of the gains of
+  chromosome 7 and 50 % of the losses of 3p get their class.
+- At half noise, changes of one copy at low purity can be significant with
+  levels between −0.25 and 0.20, the neutral band of the classes (section
+  10), and neutral calls are dropped. Without purity, a gain of chromosome
+  7 is then found in 29 % of the runs below a purity of 0.37, and in 58 %
+  with the exact purity. At the calibrated noise, such a change is
+  significant only beyond the neutral band, and the three conditions find
+  the same changes.
+
+**Germline changes read as somatic.** The somatic profile corrects every
+level for purity, as if every change were in the tumour cells only. A
+germline deletion of one copy (level −1) then becomes 0 copies at purities
+of 0.20 and 0.45, and 0.57 at 0.70; a germline gain of one copy (+0.58)
+becomes 7.0, 4.2 and 3.4 copies. With the thresholds of the classes
+(section 10), the deletion is classed `deep_deletion` at any purity below
+0.94, and the gain `amplification` below 0.80. With the exact purity, all
+the BRCA2
+deletions found are classed `deep_deletion` (43 of 43; 85 of 85 at half
+noise), and all the LDLR gains found but 2 `amplification` (9 of 9; 69 of
+71). With the pathologist's purity: 40 of 43 and 9 of 9 (79 of 85 and 63
+of 71). Without purity, 67 % and 22 % get the class of their copy number.
+For deletions, the trap leaves a trace: log2(1 − p) is the lowest level a
+deletion of the tumour cells can give, and a level below it makes the
+corrected copy number negative, which ifCNV 2 sets to 0. Below a purity of
+0.5, a germline deletion of one copy always does so. Gains have no such
+bound.
+
+**False calls.** 6 % of the samples get at least one false `PASS` call
+(0.059 per sample), for α = 0.05; with ifCNV 0.2, 2 % (0.019).
+
+- 33 of the 141 false calls of the calibrated noise come from single
+  targets, 108 from segments, up to 59 targets long (median 3). The 25
+  false segments of 15 targets or more cover one or more whole genes, often
+  all the targets of a chromosome of the panel (2, 3, 8, 10, 17 or 19), at
+  levels of 0.27 to 0.81 in absolute value. Drawing again the hidden parts
+  of their runs shows where they come from: their level correlates at 0.98
+  with the mean of the simulated gene offsets and correlated noise over
+  their targets, and at 0.17 with the GC curve of the sample. The noise is
+  correlated along genes (0.64 between neighbours), so its mean over a
+  gene varies more than that of independent targets would; 6 of the 25 are
+  in samples simulated with a noise factor above 2 whose estimated factor
+  stayed below 2.
+- The PoN members, tested against estimates that leave them out (sections
+  8 and 9), get 0.065 false calls each, the other samples 0.045.
+- Corrected for purity, a chance deviation is divided by the purity: with
+  the exact purity, 89 % of the false calls are classed `deep_deletion` or
+  `amplification` (|log2| 0.85 and 0.76 in median), against 34 % without
+  purity. Their intervals of copy number do not set them apart: 73 % of
+  the false `deep_deletion` calls have an upper bound below 1 copy, and
+  90 % of the true ones. With the exact purity, 73 of the 229 `PASS` calls
+  classed `deep_deletion` are false, and 52 of the 342 classed
+  `amplification`. These shares depend on how often such changes occur:
+  here, 2 homozygous deletions and 4 amplifications in 24 samples.
+
+**Short changes and the segmentation.** The segments of a sample are tested,
+not its genes. When the segmentation does not cut out a short change, it is
+diluted in a longer segment and missed.
+
+- CDKN2A alone (4 targets) gets a segment with its bounds in 24 % of the
+  runs (67 % at half noise). Above a purity of 0.54, in samples without
+  raised noise, it is missed in 6 runs of 31. In these 6, its targets were
+  at −0.5 to −2.1 (median −1.1) and the level of the gene in `genes.tsv`
+  had a *t* of −3.3 to −6.2 (below −4.4 in 5), but the segmentation kept
+  the targets of chromosome 9 in one segment (or two, CDKN2B apart), of
+  level −0.13 to −0.40, not significant.
+- At the calibrated noise, the segment of MET covers the whole of
+  chromosome 7 (BRAF, EGFR and MET) in 40 runs of 100, and goes beyond MET
+  in 47 (in 88 % of the runs below a purity of 0.37). MET is then found in
+  17 % of these runs, against 98 % when it has a segment of its own. At
+  half noise, its segment goes beyond MET in 4 runs.
+- The two exons of BRCA2 get a segment of their own in 46 % of the runs
+  (86 % at half noise).
+- EGFRvIII: the segmentation cuts EGFR after exon 7 in 61 % of the runs
+  and also before exon 2 in 11 % (94 % and 62 % at half noise). The single
+  target of exon 1 is hard to cut out.
+- Genes are fixed before the data are seen, so the test of a gene's level
+  is valid as it stands, unlike that of a segment chosen by the
+  segmentation [40]. A diagnostic, not implemented: with a fourth family of
+  tests, the levels of the genes in `genes.tsv` with Bonferroni over the
+  30 genes at α/4, the samples without raised noise would get 0.007 false
+  gene calls each (0.007 at half noise), and CDKN2A would be found in 55 %
+  of the runs instead of 34 %, MET in 78 % instead of 60 %, ERBB2 in 56 %
+  instead of 38 % (87 %, 88 % and 79 % at half noise, from 77 %, 88 % and
+  77 %). This counts the calls of the three other families at α/3, not at
+  the α/4 they would then get.
+
+**Filters.** `noisy` removes the calls of samples whose estimated noise
+factor is above 2: the 3 samples simulated with a factor of 2 to 3 hold
+about one event in eight. `recurrent` (a call of the same type in 3
+samples or more, with a reciprocal overlap of at least 50 %, section 10)
+removes 1 or 2 of the EGFR amplifications in 100 runs: a third sample had a
+gain call over EGFR, the MET amplification or the gain of chromosome 7
+merged with EGFR by the segmentation, or a false call. The filter was meant
+for artefacts repeated across samples, such as an allele dropout under a
+primer (section 10). In the somatic profile, it also removes the recurrent
+changes of a tumour type: in a run of glioblastomas, where EGFR is
+amplified in 30 % of tumours [61], about 7 samples of 24 would carry it,
+and their calls would be flagged `recurrent`.
+
+**GC.** With `--fasta`, CDKN2A is found in 34 % of the runs, against 27 %
+without (a rerun of the same runs without `--fasta`, exact purity); MET in
+60 % against 54 %; ERBB2 in 38 % against 46 %; PTEN in 4 % against 7 %.
+False calls: 0.059 against 0.056 per sample. The GC correction does not
+explain the low detection of CDKN2A, whose exons are rich in GC.
+
+**ifCNV 0.2.** ifCNV 2 finds more changes than ifCNV 0.2 for every event
+but the somatic gain of one exon of LDLR, which neither finds: two to three
+times as many homozygous deletions and subclonal ERBB2 amplifications at
+the calibrated noise, and germline changes of one or two exons that ifCNV
+0.2 does not report. The exception is MET below a purity of 0.37 (25 %
+against 31 %), where its segment merges with the rest of chromosome 7.
+ifCNV 0.2 makes a third as many false calls at the calibrated noise (0.019
+per sample) and a seventh at half noise (0.007), with no control of their
+rate. It reports genes with a ratio, without bounds within the gene, copy
+numbers or classes.
+
+**Limits of the simulation.** The noise model is that of ifCNV 2 itself
+(Gaussian noise in log2, correlated along genes, with gene offsets), with
+parameters measured on one run of ifCNV 0.2 captured by amplicons; real
+tumour panels, captured by hybridisation and often from FFPE samples, may
+differ. The tumour cells are diploid outside the simulated changes (no
+whole-genome doubling), each sample carries at most one event, and the
+purities are uniform between 0.20 and 0.70.
+
 ## References
 
 1. Cabello-Aguilar S *et al.* ifCNV: A novel isolation-forest-based package to
@@ -1915,3 +2287,37 @@ replicates of each exon size, noise and change: 1,280 exons.
 52. Armbruster DA, Pry T. Limit of blank, limit of detection and limit of
     quantitation. *Clin Biochem Rev* 2008;29 Suppl 1:S49-S52.
     [PubMed 18852857](https://pubmed.ncbi.nlm.nih.gov/18852857/)
+53. Aitchison J, Ho CH. The multivariate Poisson-log normal distribution.
+    *Biometrika* 1989;76:643-653.
+    [doi:10.1093/biomet/76.4.643](https://doi.org/10.1093/biomet/76.4.643)
+54. Morales J, Pujar S, Loveland JE *et al.* A joint NCBI and EMBL-EBI
+    transcript set for clinical genomics and research. *Nature*
+    2022;604:310-315.
+    [doi:10.1038/s41586-022-04558-8](https://doi.org/10.1038/s41586-022-04558-8)
+55. Illumina iGenomes, *Homo sapiens* UCSC hg38: RefSeq table
+    (<https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/UCSC/hg38/Annotation/Genes/refFlat.txt.gz>)
+    and genome sequence
+    (<https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/UCSC/hg38/Sequence/WholeGenomeFasta/genome.fa>),
+    copies of 2017.
+56. Smits AJJ, Kummer JA, de Bruin PC *et al.* The estimation of tumor cell
+    percentage for molecular testing by pathologists is not accurate. *Mod
+    Pathol* 2014;27:168-174.
+    [doi:10.1038/modpathol.2013.134](https://doi.org/10.1038/modpathol.2013.134)
+57. Brownhill SC, Taylor C, Burchill SA. Chromosome 9p21 gene copy number and
+    prognostic significance of p16 in ESFT. *Br J Cancer* 2007;96:1914-1923.
+    [doi:10.1038/sj.bjc.6603819](https://doi.org/10.1038/sj.bjc.6603819)
+58. Aldea M, Lenahan SM, Locquet M-A *et al.* MTAP loss is frequent in
+    oncogene-driven NSCLC and may confer sensitivity to combined PRMT5
+    inhibitors and targeted therapies. *Ann Oncol* 2026;37:946-959.
+    [doi:10.1016/j.annonc.2026.03.001](https://doi.org/10.1016/j.annonc.2026.03.001)
+59. Gan HK, Cvrljevic AN, Johns TG. The epidermal growth factor receptor
+    variant III (EGFRvIII): where wild things are altered. *FEBS J*
+    2013;280:5350-5370.
+    [doi:10.1111/febs.12393](https://doi.org/10.1111/febs.12393)
+60. Taylor AM, Shih J, Ha G *et al.* Genomic and functional approaches to
+    understanding cancer aneuploidy. *Cancer Cell* 2018;33:676-689.e3.
+    [doi:10.1016/j.ccell.2018.03.007](https://doi.org/10.1016/j.ccell.2018.03.007)
+61. Lee M, Kang SY, Suh YL. Genetic alterations of epidermal growth factor
+    receptor in glioblastoma: the usefulness of immunohistochemistry. *Appl
+    Immunohistochem Mol Morphol* 2019;27:589-598.
+    [doi:10.1097/PAI.0000000000000669](https://doi.org/10.1097/PAI.0000000000000669)

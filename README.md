@@ -203,6 +203,23 @@ In the simulations of `docs/design.md` (sections 10 and 12), at
   0.95. By chance, 0.5 to 1 % of the exons are `suggestive` of each change
   in the runs we looked at (at most 1.6 % in theory).
 
+In a simulated tumour panel (`docs/design.md`, section 13: runs of 24 tumour
+samples, 30 genes with one target per coding exon, purities from 0.20 to
+0.70), with `--profile somatic`:
+
+- EGFR amplified to 10 copies is found in 88 % of the runs (86 of the 87
+  outside the noisy samples), MET at 6 copies in 60 %, and CDKN2A deleted on
+  both copies in 34 % (72 % above a purity of 0.54). Changes of one copy in
+  the tumour cells are found in 0 to 34 % of the runs.
+- The purity (`--purity`) does not change the tests, only the copy number
+  and the class of a call. As calls classed neutral are dropped, it can
+  still add calls of small changes in samples of low purity.
+- Every change is corrected for purity as if it were somatic: a germline
+  deletion of one copy is reported as a deep deletion (at any purity below
+  0.94), a germline gain as an amplification (below 0.80).
+- With a purity, most false calls are classed `deep_deletion` or
+  `amplification`: the correction divides chance deviations by the purity.
+
 These panels are simulated: the method has not yet been validated on samples
 with known CNVs.
 
