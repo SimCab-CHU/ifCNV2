@@ -13,6 +13,7 @@ from ifcnv import __version__
 from ifcnv.call import CALL_COLUMNS, GENE_COLUMNS, SAMPLE_COLUMNS, TEST_COLUMNS
 from ifcnv.cli import main
 from ifcnv.counts import RunCounts, write_counts
+from ifcnv.lod import LOD_COLUMNS, SUMMARY_COLUMNS
 from ifcnv.segment import BLOCK_COLUMNS, SEGMENT_COLUMNS
 from ifcnv.targets import read_bed
 
@@ -143,9 +144,16 @@ def test_call_command(tmp_path, toy_bed):
     assert calls.columns.tolist() == list(CALL_COLUMNS)
     assert record["results"]["calls"] == len(calls)
     called = pd.read_csv(output / "samples.tsv", sep="\t", index_col="sample")
-    assert called.columns.tolist() == list(SAMPLE_COLUMNS)
+    assert called.columns.tolist() == [*SAMPLE_COLUMNS, *SUMMARY_COLUMNS]
     assert called.index.tolist() == pon.index.tolist()
     assert called["purity"].isna().all()
+    lod = pd.read_csv(output / "lod.tsv", sep="\t")
+    assert lod.columns.tolist() == list(LOD_COLUMNS)
+    assert set(lod["sample"]) == set(pon.index)
+    assert lod[["power_del", "power_dup"]].stack().between(0, 1).all()
+    assert record["parameters"]["call"]["lod_level"] == 0.95
+    assert record["results"]["lod_exons"] == lod["first_target"].nunique()
+    assert called["lod_units"].tolist() == lod.groupby("sample").size()[pon.index].tolist()
     genes = pd.read_csv(output / "genes.tsv", sep="\t")
     assert genes.columns.tolist() == list(GENE_COLUMNS)
     vcfs = sorted(path.name for path in (output / "vcf").iterdir())
@@ -168,6 +176,7 @@ def test_call_command(tmp_path, toy_bed):
     assert all(len(column) == 5 for column in data["ratio"])
     assert len(data["calls"]["sample"]) == len(calls)
     assert len(data["segments"]["sample"]) == len(segments)
+    assert len(data["lod"]["sample"]) == len(lod)
     assert data["qc"]["samples"]["name"] == samples.index.tolist()
     assert data["record"]["argv"] == record["argv"]
 
@@ -188,7 +197,9 @@ def test_call_somatic_profile(tmp_path, toy_bed):
     status = main([*arguments, *options, "--no-report"])
     assert status == 0
     assert not (output / "report.html").exists()
+    assert not (output / "lod.tsv").exists()  # germline profile only
     called = pd.read_csv(output / "samples.tsv", sep="\t", index_col="sample")
+    assert called.columns.tolist() == list(SAMPLE_COLUMNS)
     assert called.loc["S0", "purity"] == 0.5
     assert np.isnan(called.loc["S1", "purity"])
     assert not (output / "vcf").exists()
@@ -196,6 +207,18 @@ def test_call_somatic_profile(tmp_path, toy_bed):
     assert record["parameters"]["call"]["profile"] == "somatic"
     assert record["parameters"]["segment"]["simulations"] == 1500
     assert record["inputs"]["purity"]["sha256"]
+
+
+def test_call_without_limits_of_detection(tmp_path, toy_bed):
+    matrix = toy_matrix(tmp_path, toy_bed)
+    output = tmp_path / "out"
+    options = ["--profile", "germline", "--exclude-samples", "^NTC", "--no-lod", "--no-report"]
+    assert main(["call", "-c", str(matrix), "-o", str(output), "-q", *options]) == 0
+    assert not (output / "lod.tsv").exists()
+    called = pd.read_csv(output / "samples.tsv", sep="\t", index_col="sample")
+    assert called.columns.tolist() == list(SAMPLE_COLUMNS)
+    record = json.loads((output / "provenance_call.json").read_text())
+    assert "lod_exons" not in record["results"]
 
 
 def test_call_options_are_checked(tmp_path, toy_bed, capsys):

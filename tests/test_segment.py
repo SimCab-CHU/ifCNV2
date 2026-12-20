@@ -26,6 +26,7 @@ from ifcnv.segment import (
     fit_offsets,
     fit_selection,
     fit_variance_prior,
+    leave_one_out_pair_correlations,
     neighbour_gaps,
     null_profiles,
     optimal_partition,
@@ -66,8 +67,32 @@ def test_chain_sums_are_generalised_least_squares():
         assert ww[0] == pytest.approx(x[rows] @ precision @ x[rows])
         # Cutting the chain before a target adds -log(1 - rho^2) to the log-determinant.
         log_det = np.linalg.slogdet(covariance[rows, rows])[1]
-        expected = np.sum(np.log(sigma[rows] ** 2)) - np.sum(chain.cut_cost[first + 1 : last + 1])
+        cut = chain.cut_cost[first + 1 : last + 1, 0]
+        expected = np.sum(np.log(sigma[rows] ** 2)) - np.sum(cut)
         assert log_det == pytest.approx(expected)
+
+
+def test_chain_with_correlations_per_column_matches_each_column():
+    rng = np.random.default_rng(34)
+    n, m = 12, 3
+    x = rng.normal(0, 0.3, (n, m))
+    sigma = rng.uniform(0.1, 0.4, (n, m))
+    rho = rng.uniform(0, 0.8, (n - 1, m))
+    blocks = np.repeat([0, 1], [7, n - 7])
+    tau2 = rng.uniform(0, 0.02, (n, m))
+    chain = Chain(x, sigma, rho, blocks, tau2)
+    found = optimal_partition(chain, 4.0)
+    for j in range(m):
+        alone = Chain(x[:, j], sigma[:, j], rho[:, j], blocks, tau2[:, j])
+        np.testing.assert_allclose(chain.cut_cost[:, j], alone.cut_cost[:, 0])
+        assert chain.cut_cost[7, j] == 0  # no correlation between blocks
+        for start in range(n):
+            np.testing.assert_allclose(
+                chain.costs_starting_at(start)[:, j], alone.costs_starting_at(start)[:, 0]
+            )
+        assert found[j] == optimal_partition(alone, 4.0)[0]
+    with pytest.raises(ValueError, match="rho needs"):
+        Chain(x, sigma, rho[:, :2], blocks)
 
 
 def segment_covariance(sigma, rho, blocks, tau2, first, last):
@@ -147,7 +172,9 @@ def test_optimal_partition_matches_exhaustive_search(with_blocks):
                 bounds = [0, *cuts, n]
                 cost = penalty * k
                 for a, b in itertools.pairwise(bounds):
-                    cost += chain.costs_starting_at(a)[b - 1 - a, column] + chain.cut_cost[a]
+                    cost += (
+                        chain.costs_starting_at(a)[b - 1 - a, column] + chain.cut_cost[a, column]
+                    )
                 if cost < best - 1e-12:
                     best, expected = cost, list(itertools.pairwise(bounds))
         assert found[column] == [(a, b - 1) for a, b in expected]
@@ -271,6 +298,24 @@ def test_pair_correlations():
     assert np.isnan(r[2])
 
 
+def test_leave_one_out_pair_correlations_match_the_direct_computation():
+    rng = np.random.default_rng(33)
+    z = rng.normal(size=(7, 8))
+    z[2, 3] = 9.0  # clipped
+    z[4] = 1.0  # constant: undefined
+    z[6] = 0.0
+    z[6, 5] = 2.0  # constant without its sixth value
+    loo = leave_one_out_pair_correlations(z, clip=4.0)
+    assert loo.shape == (6, 8)
+    for column in range(z.shape[1]):
+        expected = pair_correlations(np.delete(z, column, axis=1), clip=4.0)
+        np.testing.assert_allclose(loo[:, column], expected, rtol=1e-9, atol=1e-12)
+    assert np.isnan(loo[3:5]).all()
+    assert np.isnan(loo[5, 5])
+    assert np.isfinite(np.delete(loo[5], 5)).all()
+    assert np.isnan(leave_one_out_pair_correlations(z[:, :2], clip=4.0)).all()
+
+
 def simulated_members(targets: pd.DataFrame, rho: np.ndarray, m: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     sigma = np.ones(len(targets))
@@ -307,6 +352,34 @@ def test_fit_correlation_recovers_pairs_and_classes():
     assert (model.rho[~np.isfinite(gaps)] == 0).all()
     assert len(model.pairs) == len(targets) - 4
     assert model.pairs["distance"].isin(["overlap", ">=0"]).all()
+
+
+def test_fit_correlation_leaves_each_member_out_of_its_own_correlations():
+    """A change that a member carries over a pair raises the correlation of
+    the pair, but not the one the member is tested with."""
+    targets = overlapping_targets()
+    gaps = neighbour_gaps(targets)
+    overlap = np.nan_to_num(gaps, nan=1e9) < 0
+    rho = np.where(overlap, 0.85, 0.3)
+    rho[~np.isfinite(gaps)] = 0
+    special = np.flatnonzero(overlap)[::10]  # uncorrelated pairs: the class has a spread
+    rho[special] = 0.0
+    z = simulated_members(targets, rho, m=30, seed=10)
+    members = np.ones(30, dtype=bool)
+    members[-1] = False
+    config = SegmentConfig()
+    before = fit_correlation(z, targets, members, config)
+    assert before.sample_rho.shape == (len(targets) - 1, 30)
+    pair = int(special[3])
+    shifted = z.copy()
+    shifted[pair : pair + 2, 0] = -3.5  # a change of member 0 over the pair
+    after = fit_correlation(shifted, targets, members, config)
+    assert after.rho[pair] > before.rho[pair] + 0.1
+    assert after.sample_rho[pair, 1] > before.sample_rho[pair, 1] + 0.1
+    assert after.sample_rho[pair, 0] == pytest.approx(before.sample_rho[pair, 0], abs=0.02)
+    # A sample outside the PoN is tested with the correlations of all members.
+    np.testing.assert_array_equal(after.sample_rho[:, -1], after.rho)
+    assert (after.sample_rho[~np.isfinite(gaps)] == 0).all()
 
 
 def test_fit_correlation_with_few_members_uses_class_values():

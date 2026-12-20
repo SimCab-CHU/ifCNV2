@@ -75,6 +75,18 @@
         <div class="table-wrap"><table class="data" id="region-table"></table></div>
       </details>
     </figure>
+
+    <div class="lod" id="lod-block" hidden>
+      <h3 id="lod-title">Limits of detection</h3>
+      <p class="chart-note" id="lod-note"></p>
+      <p class="info" id="lod-info"></p>
+      <div class="filters" id="lod-filters">
+        <label class="check"><input type="checkbox" id="lod-all"> All exons</label>
+        <span class="count" id="lod-count"></span>
+      </div>
+      <div class="table-wrap"><table class="data" id="lod-table"></table></div>
+      <p class="empty" id="lod-empty" hidden>Every exon of this sample is negative or in a call.</p>
+    </div>
   </section>
 
   <section class="card" aria-labelledby="qc-title">

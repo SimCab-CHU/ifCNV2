@@ -433,6 +433,27 @@ divided by sd_t × k_j.
   that member. The MAD of a dozen values varies, so the rule also removes valid
   values: on normal data, 2.8 % of targets lose one with 12 members, 1.0 % with
   24 and 0.45 % with 40.
+- A member is tested against the variance of the other members
+  (leave-one-out), never against one that includes its own ratio. A change
+  that a member carries enters the variance it would be tested against: the
+  deviation of one value from the mean of n values is at most (n − 1)/√n
+  times their standard deviation (Samuelson's inequality [49]), 4.0 for 18
+  members, below the Bonferroni threshold of the calls (5.2 for 240 targets
+  and 6.3 for 2,000, with 17 degrees of freedom). Below the trimming
+  threshold, a change of a member was masked [51]: in simulated runs
+  (section 12), the members whose CNV made the target keep its own variance
+  found 7 % of their exon-sized CNVs where 58 % were predicted, against 65 %
+  (63 % predicted) for the samples outside the PoN; with the leave-one-out
+  estimates of this section and section 9, they find 57 % (56 % predicted;
+  `benchmarks/lod_simulation.py`, part 5).
+  The standard remedy is the externally studentized residual [50]: for each
+  member, the trimmed variance of the others, (Σ − n/(n − 1)(x − m)²) /
+  (n − 2) for a value x kept among n of mean m, on n − 2 degrees of freedom
+  (a trimmed value leaves the variance as it is). The trimming is decided
+  once on the whole row, whose median and MAD barely move without one value.
+  Each member's variance is moderated as below, with the same prior and
+  the same rule for its own variance. `noise_targets.tsv` gives the variance
+  of all the members, which the samples outside the PoN are tested against.
 
 ### Moderation by empirical Bayes
 
@@ -657,6 +678,20 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
   [0, 0.98], and are 0 between chromosomes. They are correlations of the
   z-scores, which include the offsets: the ρ of the chain follows from them
   once τ is known (next section).
+- A member is segmented with the correlations of the other members
+  (leave-one-out), for the reason given in section 8: a change of a member
+  that spans a pair of neighbours raises their correlation, which then
+  explains the change away as correlated noise. In simulated runs (section
+  12), with the leave-one-out variance of section 8 alone, the segments of
+  the members held 20.5 % of their exon-sized CNVs of three targets, against
+  57.7 % for the samples outside the PoN; with the correlations of the same
+  run without CNV, 36.4 %. For each member, r is computed over the
+  m − 1 others (one pass of cumulative sums: the sums of the run minus the
+  member's terms), shrunk towards the same class value with the weight
+  spread² / (spread² + 1/(m − 4)), and turned into the ρ of the chain as
+  below. The samples outside the PoN keep the values of all the members.
+  The penalty (below) is calibrated with the latter; the members' values
+  differ from them by their sampling error.
 - One value per class is not enough. In the example run, 8 of the 13 PoN
   members have breakpoints with class values (6 when the offsets were
   ignored), mostly at pairs where the members' correlation is far below the
@@ -672,7 +707,7 @@ the ρ between them) removes most of the excess. Most, not all: what remains at
 - `correlation.tsv` lists every pair: the gap, the distance class, the
   members' correlation (`members_r`), its shrunk value (`shrunk`) and the
   correlation of the noise within blocks used by the chain (`rho`, 0 between
-  blocks).
+  blocks), all computed over every member.
 
 ### Gene offsets
 
@@ -1093,9 +1128,13 @@ probability 1 − α/3. Its segments are then its chromosomes, fixed in
 advance, and each family of tests makes a false call with probability α/3 at
 most: a false call has probability α at most. The argument holds under the
 noise model of sections 8 and 9, estimated from the PoN members. The
-simulations below check it on counts: it holds for the PoN members, but not
-for the samples outside the PoN, whose gene offsets are larger than those of
-the members it is estimated from.
+simulations below check it on counts: a sample without CNV gets a call about
+twice as often as α, inside and outside the PoN alike in runs of up to 24
+samples, because estimates of the model are taken as better known than they
+are (the degrees of freedom of the variances of single targets, the
+estimates behind the penalty). In runs of 48, the samples outside the PoN
+get calls twice as often as the members: their gene offsets are larger than
+those of the members the offset variances are estimated from.
 In a sample with breakpoints, the segments are chosen from the data that
 test them, and their tests are optimistic [40]: `p_adjusted` then ranks the
 calls of that sample rather than giving their error rate. The penalty needs
@@ -1166,7 +1205,8 @@ B.
   df = (N + v)² / (N²/df_N + 1/(2I)), I being the Fisher information of v.
 - The variance of each target is estimated on df_t degrees of freedom: those
   of its PoN members plus those of the prior (section 8; 12 + 5.7 for most
-  targets of the example run). The GLS mean of a part weighs target t by
+  targets of the example run), one fewer for a member, whose own ratio is
+  left out. The GLS mean of a part weighs target t by
   c_t = (S⁻¹1)_t / 1′S⁻¹1, and its noise variance changes by c_t times the
   relative change of the variance of target t (the weights minimise it:
   envelope theorem). Hence df_N = 1/Σ c_t²/df_t: df_t for one target, more
@@ -1326,90 +1366,122 @@ Samples without CNV with a breakpoint or a call (all scenarios):
 
 | Samples | α | Breakpoint, PoN members | Call, PoN members | Breakpoint, outside the PoN | Call, outside the PoN | Call, all |
 |---|---|---|---|---|---|---|
-| 12 | 0.05 | 0.054 | 0.043 | 0.312 | 0.195 | 0.084 |
-| 12 | 0.01 | 0.026 | 0.014 | 0.156 | 0.078 | 0.031 |
-| 24 | 0.05 | 0.030 | 0.028 | 0.160 | 0.215 | 0.060 |
-| 24 | 0.01 | 0.008 | 0.011 | 0.055 | 0.055 | 0.018 |
-| 48 | 0.05 | 0.026 | 0.022 | 0.096 | 0.196 | 0.045 |
-| 48 | 0.01 | 0.008 | 0.005 | 0.036 | 0.092 | 0.016 |
+| 12 | 0.05 | 0.162 | 0.099 | 0.195 | 0.102 | 0.100 |
+| 12 | 0.01 | 0.062 | 0.034 | 0.031 | 0.023 | 0.031 |
+| 24 | 0.05 | 0.108 | 0.098 | 0.110 | 0.117 | 0.101 |
+| 24 | 0.01 | 0.034 | 0.035 | 0.031 | 0.031 | 0.034 |
+| 48 | 0.05 | 0.080 | 0.080 | 0.076 | 0.164 | 0.091 |
+| 48 | 0.01 | 0.025 | 0.030 | 0.028 | 0.056 | 0.033 |
 
-- The PoN members get a call at the rate α or below (0.014 for 0.01 in runs
-  of 12, within one standard error of it). Their breakpoints exceed α/3, by
-  1.6 to 3.2 times at α = 0.05 and 2.4 to 7.8 times at α = 0.01, more in
-  small runs: the penalty is calibrated on profiles drawn from the fitted
-  model, whose estimates (from the members of the run) they take as exact.
-  The tests of the levels keep the calls of the members below α; their
-  single-target calls stay within their share (0.003 to 0.008).
-- The samples outside the PoN (13 to 27 % of the samples without CNV) get a
-  call 4 to 9 times as often as α, from segments and single targets alike.
-  The PoN is chosen on the same data: the Isolation Forest leaves out the
-  samples whose noise, segment score or autocorrelation stand out (section
-  7), and a gene offset or a target that chance made large raises the
-  segment score. The members, on which the noise model and the offset
-  variances are estimated, are the samples where chance did not; the others
-  are tested against them. On the whole genes of the samples without CNV,
-  the sum of t² over its expectation df/(df − 2) is 0.89 to 1.04 for the
-  members and 1.5 to 2.5 outside the PoN when τ > 0 (without offsets, 0.56
-  to 0.91: an offset variance estimated at 0 or above is then
-  conservative).
-- Over all the samples, the rate is near α in runs of 48 samples at
-  α = 0.05 (0.045), above it in smaller runs and at α = 0.01. Estimating the
-  offset variances on all the samples (robustly), a factor of the offsets of
-  the samples outside the PoN (section 9, off by default), or a calibration
-  of their tests that simulates the selection would address it; none is
-  implemented. Calls outside the PoN carry no flag: these samples are where
-  CNVs are expected, as in ifCNV 0.2, which calls the aberrant samples only.
+- A sample without CNV gets a call about twice as often as α: 0.091 to
+  0.101 at α = 0.05 and 0.031 to 0.034 at α = 0.01. The PoN members and the
+  samples outside the PoN get calls at similar rates in runs of 12 and 24
+  samples; outside the PoN, twice as often in runs of 48. Before the
+  leave-one-out estimates of sections 8 and 9, the members got a call at
+  0.005 to 0.043, and the samples outside the PoN at 0.055 to 0.215 (4 to 9
+  times α): a member's own ratios entered the variances and correlations it
+  was tested against, which hid its chance deviations along with its CNVs
+  (section 12).
+- About half of the calls come from single targets, whose share is α/3
+  (0.017 at α = 0.05): 0.031 to 0.061 of the members and 0.016 to 0.040 of
+  the samples outside the PoN get one, and 0.079 to 0.096 of all the
+  samples when every gene has τ = 0.15. The variance of a target is
+  moderated with a prior fitted on the variances of the members' ratios,
+  which include the gene offsets; the noise within genes, which the
+  single-target test uses, is what remains once the offset variance is
+  subtracted (section 9). An offset shared by the targets of a gene makes
+  their total variances alike, and the prior's degrees of freedom d0 grow
+  with τ: in runs of 24 samples without CNV
+  (`benchmarks/single_target_tail.py`, 10 runs per τ), 7 to 16 at τ = 0,
+  14 to 22 at τ = 0.07 and 22 to 94 at τ = 0.15. The noise within genes does
+  not become more alike, so its variances get too many degrees of freedom:
+  the p-values of the single-target tests below 10⁻⁴ are 1.3 to 2.3 times
+  as many as expected at τ ≤ 0.07 and 3.4 to 5.6 times at τ = 0.15. With
+  the degrees of freedom of the target's own variance (n − 2 for a member,
+  n − 1 otherwise), they are 0.7 to 1.8 times as many. Fitting the prior on
+  the noise within genes (the deviations from the gene's mean, in which the
+  offset cancels) would correct it; it is not implemented.
+- Segments: 0.028 to 0.068 of the members and 0.086 to 0.132 of the samples
+  outside the PoN get a call at α = 0.05. The members' breakpoints exceed
+  α/3 by 4.8 to 9.7 times at α = 0.05 (1.6 to 3.2 times before the
+  leave-one-out estimates): the penalty is calibrated on profiles drawn
+  from the fitted model, whose estimates it takes as exact, while each
+  member is now segmented with estimates that leave out its own ratios. The
+  tests of the levels, with Student's t, keep the calls well below the
+  breakpoints.
+- On the whole genes of the samples without CNV, the sum of t² over its
+  expectation df/(df − 2) is 0.89 to 1.04 for the members and 1.3 to 1.9
+  outside the PoN when τ > 0 (without offsets, 0.68 to 0.92: an offset
+  variance estimated at 0 or above is then conservative). The samples
+  outside the PoN are those that the Isolation Forest left out (section 7),
+  among them those whose gene offsets chance made large, and the offset
+  variances are estimated on the members. Estimating them on all the
+  samples (robustly), a factor of the offsets outside the PoN (section 9,
+  off by default), or a calibration of their tests that simulates the
+  selection would address it; none is implemented. Calls outside the PoN
+  carry no flag: these samples are where CNVs are expected, as in ifCNV
+  0.2, which calls the aberrant samples only.
 
-CNVs found at α = 0.05 (a call of the right type that overlaps the CNV by at
-least 50 % of the targets of each), all scenarios:
+CNVs found (a call of the right type that overlaps the CNV by at least 50 %
+of the targets of each), all scenarios and run sizes:
 
-| CNV | Loss, runs of 12 and 24 | Loss, runs of 48 | Gain, runs of 12 and 24 | Gain, runs of 48 |
+| CNV | Loss, α = 0.05 | Loss, α = 0.01 | Gain, α = 0.05 | Gain, α = 0.01 |
 |---|---|---|---|---|
-| 1 target | 0.49 | 0.84 | 0.22 | 0.32 |
-| 2 targets | 0.68 | 0.84 | 0.10 | 0.28 |
-| 3 targets | 0.81 | 0.91 | 0.29 | 0.38 |
-| 5 targets | 0.91 | 0.96 | 0.38 | 0.56 |
-| 10 targets | 0.98 | 0.98 | 0.67 | 0.83 |
-| Whole gene | 0.96 | 0.97 | 0.68 | 0.74 |
+| 1 target | 0.93 | 0.88 | 0.48 | 0.36 |
+| 2 targets | 0.95 | 0.91 | 0.36 | 0.23 |
+| 3 targets | 0.93 | 0.90 | 0.49 | 0.33 |
+| 5 targets | 0.97 | 0.95 | 0.63 | 0.49 |
+| 10 targets | 0.98 | 0.97 | 0.77 | 0.64 |
+| Whole gene | 0.95 | 0.90 | 0.72 | 0.64 |
 
-- Losses of one copy are found from one target in runs of 48 samples; gains
-  need more targets. In small runs, the variances of the targets have fewer
+- Before the leave-one-out estimates, at α = 0.05, losses of 1 to 3
+  targets were found in 49 to 81 % of the runs of 12 and 24 samples and in
+  84 to 91 % of the runs of 48; gains of 1 to 3 targets in 10 to 29 % and 28
+  to 38 %.
+- Gains are found less often than losses: log2(3/2) = 0.58 is 58 % of the
+  shift of a loss. In small runs, the variances of the targets have fewer
   degrees of freedom, and Student's t raises the thresholds.
 - Gene offsets as large as the change hide it: a whole-gene gain is found in
-  95 to 100 % of the runs at τ ≤ 0.07, and in 27 % (runs of 12 and 24) and
-  38 % (runs of 48) at τ = 0.15 in every gene, where the gain is 3.9
-  standard deviations of an offset.
-- At α = 0.05, 2 to 14 % of the samples with a CNV also get a call
-  elsewhere.
-- A run of 48 samples takes about 2 s: 1.0 s for the normalisation, the PoN
-  and the noise model, 0.5 s for the segmentation and 0.5 s for the calls.
+  97 to 100 % of the runs at τ ≤ 0.07, and in 31 % at τ = 0.15 in every gene
+  (61 % when τ is spread between genes), where the gain is 3.9 standard
+  deviations of an offset.
+- At α = 0.05, 5 to 19 % of the samples with a CNV also get a call
+  elsewhere (2 to 14 % before the leave-one-out estimates).
+- A run of 48 samples takes about 2.3 s: 1.0 s for the normalisation, the
+  PoN and the noise model, 0.8 s for the segmentation and 0.5 s for the
+  calls.
 
 ### Example run of ifCNV 0.2
 
-The command takes 3 s from the count matrix to the VCF files. It makes 21
-calls in 12 of the 22 samples; 6 pass the filters.
+The command takes about 3 s from the count matrix to the VCF files, the
+limits of detection (section 12) included. It makes 23 calls in 13 of the 22
+samples; 9 pass the filters.
 
 - The changes that ifCNV 0.2 reports (`examples/output_chromArm`) are
   called: 4q12 (PDGFRA and KIT, 61 targets) amplified in N22D01242 (log2
-  1.97, 7.9 copies: cn 6, "6 or more") and in P22D01262 (1.49, 5.6 copies),
-  and PTEN lost on both copies in N22D01242 (−2.51, 0.35 copies; the two
+  1.96, 7.8 copies: cn 6, "6 or more") and in P22D01262 (1.49, 5.6 copies),
+  and PTEN lost on both copies in N22D01242 (−2.53, 0.35 copies; the two
   segments of section 9 merged). N22D01235 also carries the 4q12
   amplification (1.13, 4.4 copies), with losses of PTEN (−0.77, 1.2 copies)
-  and BRCA2 (−0.83, 1.1 copies). The three 4q12 calls are `recurrent`.
-- N22D01235 and D22D01243T are flagged `baseline`: their baselines rest on 42
-  % and 21 % of their autosomal targets. D22D01243T has a gain of BRCA2
-  (0.77, 3.4 copies) and an intermediate loss of NF1 (−0.32, 1.6 copies).
+  and BRCA2 (−0.82, 1.1 copies). The three 4q12 calls are `recurrent`.
+- N22D01235 is flagged `baseline`: its baseline rests on 42 % of its
+  autosomal targets. D22D01243T, whose baseline rests on 64 % of them, has
+  a gain of BRCA2 (0.95, 3.9 copies).
 - Short changes: BRCA2 exon 2 lost on both copies in D22D01255T (one target,
-  −5.00) and BRCA2 exons 19-20 lost in P22D01258 (3 targets, −0.82). The
+  −5.00) and BRCA2 exons 19-20 lost in P22D01258 (3 targets, −0.83). The
   loss of PTEN exon 1 in P22D01258 (one target, −0.76), called with the
   normal distribution, is not called with Student's t.
-- PoN members with a call, 3 of 13: D22D01253T (BRCA2, +0.48, 2.8 copies),
-  X22D01254 (BRCA2 exons 2-3, 3 targets, −0.98) and D22D01259T (NF1 exon 15,
-  2 targets, −0.83). E22D01256T, whose PTEN is at +0.54 (t = 2.9, 14 degrees
-  of freedom), is not called.
-- The three noisy samples, of noise factors 3.3 to 6.7, have 8 calls, all
-  `noisy`: P22D01234 1, X22D00876 1 and X22D00867 6, among which four
-  single targets of BRCA2 exon 11, from −6.65 to +6.72.
+- PoN members with a call, 5 of 13: D22D01253T (BRCA2, +0.58, 3.0 copies),
+  X22D01254 (BRCA2 exons 2-3, 3 targets, −0.93), D22D01259T (NF1 exons
+  15-18, 8 targets, −0.37, 1.5 copies, `intermediate`), E22D01256T (PTEN,
+  22 targets, +0.65, 3.1 copies) and P22D01257 (BRCA2 exon 27, one target,
+  −0.66, `intermediate`). The last two come with the leave-one-out
+  estimates of sections 8 and 9: E22D01256T's PTEN was at t = 2.9 while its
+  own ratios entered its variances and correlations.
+- The three noisy samples, of noise factors 3.3 to 6.7, have 9 calls, all
+  `noisy`: P22D01234 1 and X22D00867 8, among which four single targets of
+  BRCA2 exon 11, from −6.78 to +6.78, and a gain of NF1 exons 11-42 (97
+  targets, +1.13).
 
 The true copy numbers of these samples are not known: agreeing with ifCNV
 0.2 is not a validation.
@@ -1442,15 +1514,19 @@ does not depend on a server that may change.
 
 | Run | Samples | Targets | Size | Opened in |
 |---|---|---|---|---|
-| Small synthetic run: 4 chromosomes, 12 genes of 10 targets | 16 | 120 | 0.09 MB | 0.08 s |
-| Example run of ifCNV 0.2 | 32 (22 analysed) | 388 (387 analysed) | 0.19 MB | 0.09 s |
+| Small synthetic run: 4 chromosomes, 12 genes of 10 targets | 16 | 120 | 0.30 MB | 0.08 s |
+| Example run of ifCNV 0.2 | 32 (22 analysed) | 388 (387 analysed) | 0.55 MB | 0.11 s |
 | Large synthetic run: 22 autosomes, genes of 20 targets | 48 | 20,000 | 11.7 MB | 0.3 s |
 
 Times measured in headless Chromium (Playwright), the only browser the
 report has been tested in. With 20,000 targets, changing sample redraws both
 charts in about 10 ms. The size grows with samples × targets, about 12 bytes
 per target and sample: log2 ratios are rounded to 3 decimals and z-scores to
-1 in the page only.
+1 in the page only. The table of limits of detection (section 12) adds about
+115 bytes per exon and sample, up to 100,000 rows (about 12 MB); past them,
+it is left to `lod.tsv`, and the page gives the number of exons of each
+sample in each status: so for the large synthetic run, whose table has
+960,000 rows.
 
 The data are embedded as JSON in a `<script type="application/json">`
 element, with `<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026`.
@@ -1478,6 +1554,12 @@ checks both, and that the page refers to no external resource.
   the scale are drawn as triangles at the edge. In the germline profile,
   dashed lines mark one and three copies (log2 ratios −1 and
   log2(3/2) = 0.58).
+- **Limits of detection** (germline profile, section 12): for the selected
+  sample, the exons that are neither negative nor in a call (or all of them),
+  with the power and the limit of detection of a deletion and of a
+  duplication, the likelihood ratio, the status and what limits the power.
+  Selecting an exon shows its region. Past 100,000 rows in the run, only the
+  number of exons in each status.
 - **Region**: the genes of the selected call, or of a target clicked in the
   profile, with 3 targets on each side (at most 400 targets), in every sample
   of the run: the sample as a thick line, the other samples as thin grey
@@ -1505,6 +1587,187 @@ colour scheme of the system.
   readable as a cloud, but single-target changes are then easier to find in
   the table of calls than in the chart.
 - The report has been tested in Chromium only.
+
+## 12. Limits of detection (per exon)
+
+`ifcnv call` writes `lod.tsv` in the germline profile (`--no-lod` to skip
+it; `--lod-level`, 0.95 by default) and adds four columns to `samples.tsv`:
+`lod_units` (exons evaluated), `negative_del` and `negative_dup` (exons
+negative for that change) and `suggestive` (exons whose level favours a
+change). Nothing is refitted: every term comes from the noise model, the
+segmentation and the calls of the run.
+
+### Question
+
+A sample without a call at an exon says nothing by itself: the exon may be
+normal, or carry a change that the run could not see. For each sample and
+each exon, the module gives the probability that a heterozygous deletion or
+duplication of that exon alone (P − 1 or P + 1 copies, P being the normal
+copy number) is called, and the limit of detection: the copy number called
+with probability 95 %, in the sense of the limit of detection of clinical
+chemistry [52]. These are probabilities before the observation; the
+likelihood ratio below reads the observed level.
+
+### Exons
+
+An exon is a run of consecutive targets with the same chromosome, region
+(gene), exon (`--exon-field`) and block (section 9). A target whose name
+gives no exon is a unit of its own.
+
+### The two routes of a call
+
+A change of the exon is called by either route of section 10.
+
+- **Single target.** In the piece of quiet targets that holds target i of
+  the exon, the estimate of its shift, e_i′Mx / e_i′Me_i (section 10), has
+  mean d g_i when every target of the exon E is shifted by d, with
+  g_i = e_i′M1_E / e_i′Me_i: the other targets of the exon, shifted too and
+  correlated with i, absorb part of the shift. Q being tridiagonal, g_i only
+  involves the neighbours of i within E. The target is called when the
+  estimate exceeds q times its estimated standard error, q being the
+  Bonferroni quantile of Student's t of section 10, and the bound of the
+  neutral band. The variance being estimated on df_t degrees of freedom,
+  the probability is averaged over 32 nodes of its χ² distribution (the
+  midpoints of classes of equal probability). The exon is called by this
+  route when one of its targets is: the most likely one is counted.
+- **Breakpoints, then the level.** The segment [S, T] that holds the exon
+  [a, b] is cut into [S, a − 1], [a, b] and [b + 1, T]: k = 0, 1 or 2
+  breakpoints, each costing β plus its cut cost (section 9). On the profile
+  of a unit shift of the exon, without noise, the three segments cost
+  nothing, and the gain of −2 log likelihood is the cost λ of [S, T] on
+  that profile (with the offsets of the blocks when [S, T] spans several).
+  A shift d gives the gain a noncentral χ² distribution with k degrees of
+  freedom and noncentrality d²λ, which must exceed kβ plus the cut costs.
+  The level of the exon is then tested against the baseline of the sample
+  (section 10), with the variance of the offsets, Bonferroni over the
+  segments of the sample plus the k new ones, and the neutral band.
+
+The power is the larger of the two probabilities, a lower bound of their
+union. The limit of detection is found by bisection on the log2 shift (30
+steps), between 0 and log2(6/P) for a gain (`max_copies`) or −3 for a loss
+(the floor of a loss of every copy, below which a target keeps only its
+pseudocount); it is "not reached" when even that extreme is not called
+with probability 95 %. `limit_del` and `limit_dup` say which route bounds
+the power: `target`, `breakpoint` (the segmentation) or `level` (the test of
+the level).
+
+### Likelihood ratio
+
+After the observation, `log10_lr_del` and `log10_lr_dup` compare the
+observed level of the exon against the baseline of the sample (its GLS
+mean, standard error and degrees of freedom from the level test of
+section 10) under the normal copy number and under the change: the log10
+ratio of the two Student's t densities. Positive values favour the normal
+copy number. The level is read against the baseline, not against the other
+exons of the gene: within a whole-gene change that was not called, an exon
+would look normal against its neighbours.
+
+### Status
+
+Each exon gets, for each change, the first status that applies:
+
+| Status | Condition |
+|---|---|
+| `call` | a call of the sample overlaps the exon |
+| `suggestive` | the level favours the change at least 10 to 1 (log10 LR < −1) |
+| `low_power` | the power is below `--lod-level` |
+| `ambiguous` | the normal copy number is not favoured 10 to 1 (log10 LR < 1) |
+| `negative` | otherwise: the change would have been called with probability 95 %, and the level favours the normal copy number |
+
+`suggestive` is not a call: by chance, the level of an exon favours a change
+10 to 1 with probability at most 1.6 % for each change. With z the level and
+δ the change, both in standard errors, the log10 ratio is
+(δ²/2 − zδ)/ln 10 (normal approximation), below −1 when
+z > δ/2 + ln 10/δ, which is at least √(2 ln 10) = 2.15. In the example run
+of ifCNV 0.2, 0.6 % of the exons outside calls are suggestive of a deletion
+and 0.8 % of a duplication.
+
+### Computation
+
+The level tests of all the exons of a sample are computed at once: each
+exon leaves the baseline, the sums of the blocks of the baseline are
+updated from cumulative sums of its runs of targets, and the variances of
+the offsets are fitted for all the exons together. They agree with the
+tests of one exon at a time (`tests/test_call.py`). The bisection evaluates
+both routes for every exon at each of its 30 steps, at 32 nodes. For 48
+samples × 20,000 targets (960,000 exons), the limits of detection take
+about 120 s (about 1,000 s one exon at a time), against about 250 s for the
+stages before them.
+
+### Calibration
+
+`benchmarks/lod_simulation.py` simulates runs of 24 samples: 6 chromosomes
+of 4 genes of 10 exons, of 1 or 3 targets each; Gaussian log2 depths with a
+noise of standard deviation 0.15 or 0.25, correlated at 0.6 between
+neighbouring targets of a gene, and gene offsets of standard deviation
+0.04. Each replicate draws a run without CNV, then the same run (the same
+noise) with 4 CNVs in 4 samples, all deletions (log2 −1) or all
+duplications (log2 0.585) of one copy of one exon. The power predicted on
+the run without CNV is compared with the detection in the run with the
+CNVs: a call of the right type of that sample overlapping the exon. 40
+replicates of each exon size, noise and change: 1,280 exons.
+
+| Targets per exon | Change | Predicted | Detected |
+|---|---|---|---|
+| 1 | Deletion | 0.865 | 0.853 |
+| 1 | Duplication | 0.434 | 0.413 |
+| 3 | Deletion | 0.716 | 0.741 |
+| 3 | Duplication | 0.199 | 0.216 |
+
+| Predicted power | Mean predicted | Detected | Exons |
+|---|---|---|---|
+| 0 to 0.2 | 0.066 | 0.110 | 344 |
+| 0.2 to 0.5 | 0.361 | 0.417 | 242 |
+| 0.5 to 0.8 | 0.651 | 0.587 | 223 |
+| 0.8 to 0.9 | 0.852 | 0.822 | 90 |
+| 0.9 to 0.95 | 0.919 | 0.800 | 40 |
+| 0.95 to 0.99 | 0.969 | 0.897 | 29 |
+| 0.99 to 1 | 0.999 | 0.990 | 312 |
+
+- On average, the prediction holds: within 0.03 of the fraction detected
+  for each exon size and change. Split by membership in the PoN, the largest
+  gap is that of the deletions of 3 targets outside the PoN: 0.68 predicted,
+  0.75 detected, over 96 exons (1.5 standard errors of the fraction
+  detected).
+- By membership in the PoN of the run with the CNVs (part 5): the members
+  whose CNV made a target of the exon keep its own variance found 57 % of
+  these CNVs, with 56 % predicted (286 exons; 7 % before the leave-one-out
+  estimates, section 8); the other members 42 % (46 % predicted, 431
+  exons); the samples outside the PoN 65 % (62 % predicted, 563 exons).
+- Of the exons predicted at 95 % or more, 98.2 % were detected (341
+  exons).
+- The predicted power is too steep: too low below 0.5 (0.066 against 0.110
+  detected below 0.2), too high between 0.5 and 0.99 (0.919 against 0.800
+  between 0.9 and 0.95). 153 of the 159 exons predicted between 0.8 and
+  0.99 are bounded by the route of single targets. A statistic more
+  dispersed than the model assumes gives this shape. The power treats the
+  factor k_j of the sample as exact; it is estimated from the MAD of the
+  differences between neighbouring targets, whose Gaussian efficiency of
+  37 % [21] gives a relative standard error of about 1/√(0.74 m) for m
+  differences (0.075 for 240). In these runs, where every target has the
+  same noise, k_j is the likely cause; on real panels, the prior degrees of
+  freedom d0 of the target variances, which the gene offsets inflate
+  (section 10), add to it.
+- No exon with a missed CNV got the status `negative` (part 6, statuses
+  read from the run with the CNVs, as for a real sample): of the 130 missed
+  deletions, 109 were `suggestive`, 20 `low_power` and 1 `ambiguous`; of the
+  439 missed duplications, 273, 165 and 1. Every CNV found had the status
+  `call`.
+- In the runs without CNV, 1.0 to 1.7 % of the PoN members and 2.4 to
+  6.8 % of the other samples got a call (α = 0.05).
+
+### Limits
+
+- The routes are counted alone: the power is a lower bound of their union.
+- The gain of the breakpoints follows a noncentral χ² only approximately:
+  the partition is optimised, not tested at the true breakpoints.
+- The probabilities use the noise model of the run, and take its estimates
+  as exact. A noise that the model does not see, such as a correlated noise
+  specific to one sample, makes them optimistic; so do the uncertainty of
+  k_j and the inflated d0 near the threshold of the single-target route
+  (above).
+- Germline profile only. In the somatic profile, the limit would be a
+  minimum purity per state; it is not implemented yet.
 
 ## References
 
@@ -1640,3 +1903,15 @@ colour scheme of the system.
     section "Safe Sinks".
     <https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html>
     (read in its source, <https://github.com/OWASP/CheatSheetSeries>).
+49. Samuelson PA. How deviant can you be? *J Am Stat Assoc*
+    1968;63:1522-1525.
+    [doi:10.2307/2285901](https://doi.org/10.2307/2285901)
+50. Cook RD, Weisberg S. *Residuals and Influence in Regression.* New York:
+    Chapman and Hall; 1982.
+    <https://conservancy.umn.edu/items/128d305b-746c-4f3d-be1b-d0e37e7ff6e9>
+51. Davies L, Gather U. The identification of multiple outliers. *J Am Stat
+    Assoc* 1993;88:782-792.
+    <https://research.tue.nl/en/publications/the-identification-of-multiple-outliers/>
+52. Armbruster DA, Pry T. Limit of blank, limit of detection and limit of
+    quantitation. *Clin Biochem Rev* 2008;29 Suppl 1:S49-S52.
+    [PubMed 18852857](https://pubmed.ncbi.nlm.nih.gov/18852857/)

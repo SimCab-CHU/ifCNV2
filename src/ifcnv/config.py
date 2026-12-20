@@ -346,6 +346,8 @@ class CallConfig:
         min_contrast_members: Fewest PoN members with which the variance of
             the gene offsets of a contrast is measured; with fewer, the offset
             model of the segmentation gives it.
+        lod_level: Germline profile: probability of a call at which the limit
+            of detection of each exon is given (``ifcnv.lod``).
     """
 
     profile: Profile = "germline"
@@ -358,6 +360,7 @@ class CallConfig:
     recurrent_samples: int = 3
     max_iterations: int = 10
     min_contrast_members: int = 5
+    lod_level: float = 0.95
 
     def __post_init__(self) -> None:
         if self.profile not in ("germline", "somatic"):
@@ -390,6 +393,8 @@ class CallConfig:
             raise InputError(f"max_iterations must be >= 1, got {self.max_iterations}")
         if self.min_contrast_members < 3:
             raise InputError(f"min_contrast_members must be >= 3, got {self.min_contrast_members}")
+        if not 0.5 <= self.lod_level < 1:
+            raise InputError(f"lod_level must be in [0.5, 1), got {self.lod_level}")
 
     def segment_config(self, simulations: int | None = None, seed: int = 0) -> SegmentConfig:
         """Settings of the segmentation of a call: the breakpoints get

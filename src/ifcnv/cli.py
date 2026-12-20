@@ -228,6 +228,7 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         description=(
             "Call the copy-number variants of one run from its count matrix. Writes "
             "calls.tsv, one VCF file per sample (vcf/), an HTML report (report.html), "
+            "the limits of detection of each exon (lod.tsv, germline profile), "
             "genes.tsv, samples.tsv, segments.tsv, and the intermediate tables "
             "qc_targets.tsv, qc_samples.tsv, log2_depth.tsv, pon.tsv, log2_ratio.tsv, "
             "noise_targets.tsv, z_score.tsv, correlation.tsv and offsets.tsv, with "
@@ -404,6 +405,26 @@ def _add_call_command(commands: argparse._SubParsersAction) -> None:
         default=True,
         help="write report.html, a self-contained HTML report of the run (default: on)",
     )
+    calls.add_argument(
+        "--lod",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "germline profile: write lod.tsv, the probability of calling a deletion or a "
+            "duplication of one copy of each exon in each sample, its limit of detection "
+            "and the likelihood ratio of its level (default: on)"
+        ),
+    )
+    calls.add_argument(
+        "--lod-level",
+        type=float,
+        default=call_defaults.lod_level,
+        metavar="P",
+        help=(
+            "probability of a call at which the limits of detection are given "
+            "(default: %(default)s)"
+        ),
+    )
 
     segmentation = parser.add_argument_group("segmentation")
     segmentation.add_argument(
@@ -452,6 +473,7 @@ def run_call(args: argparse.Namespace) -> int:
         thresholds=args.thresholds,
         max_noise_factor=args.max_noise_factor,
         recurrent_samples=args.recurrent_samples,
+        lod_level=args.lod_level,
     )
     segment_config = call_config.segment_config(args.simulations, args.seed)
     if args.purity is not None and args.profile != "somatic":
@@ -483,6 +505,24 @@ def run_call(args: argparse.Namespace) -> int:
         purity=None if purity is None else purity.to_dict(),
         annotation=annotation,
     )
+    lod = None
+    sample_table = result.samples
+    if args.lod and args.profile == "germline":
+        from ifcnv.lod import lod_run, lod_summary
+
+        lod = lod_run(
+            pon.log2_ratio,
+            kept.targets,
+            pon,
+            noise,
+            segmentation,
+            result,
+            call_config,
+            target_config=target_config,
+        )
+        sample_table = sample_table.join(lod_summary(lod, list(sample_table.index)))
+    elif args.lod:
+        log.info("Limits of detection: germline profile only, none written")
 
     output = _output_directory(args.output)
     qc_targets = qc.targets
@@ -514,7 +554,9 @@ def run_call(args: argparse.Namespace) -> int:
     result.segments.to_csv(output / "segments.tsv", sep="\t", index=False, float_format="%.4g")
     result.calls.to_csv(output / "calls.tsv", sep="\t", index=False, float_format="%.4g")
     result.genes.to_csv(output / "genes.tsv", sep="\t", index=False, float_format="%.4g")
-    result.samples.to_csv(output / "samples.tsv", sep="\t", float_format="%.4g")
+    sample_table.to_csv(output / "samples.tsv", sep="\t", float_format="%.4g")
+    if lod is not None:
+        lod.to_csv(output / "lod.tsv", sep="\t", index=False, float_format="%.4g")
     if args.vcf:
         _write_vcfs(
             result.calls,
@@ -568,6 +610,10 @@ def run_call(args: argparse.Namespace) -> int:
             ((result.samples["calls"] > 0) & result.samples["in_pon"]).sum()
         ),
     }
+    if lod is not None:
+        results["lod_exons"] = int(lod["first_target"].nunique())
+        results["lod_negative_del"] = round(float((lod["status_del"] == "negative").mean()), 4)
+        results["lod_negative_dup"] = round(float((lod["status_dup"] == "negative").mean()), 4)
     record = build_record("call", args.argv, parameters=parameters, inputs=inputs, results=results)
     write_record(record, output / "provenance_call.json")
     if args.report:
@@ -583,6 +629,7 @@ def run_call(args: argparse.Namespace) -> int:
             record=record,
             target_config=target_config,
             run_name=output.resolve().name,
+            lod=lod,
         )
         write_report(output / "report.html", data)
     return 0

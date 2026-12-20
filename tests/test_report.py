@@ -8,8 +8,10 @@ import subprocess
 from importlib import resources
 
 import numpy as np
+import pandas as pd
 import pytest
 
+from ifcnv import report
 from ifcnv.report import SCRIPT, _finite, _number, render_report, write_report
 
 DATA_TAG = '<script type="application/json" id="ifcnv-data">'
@@ -70,6 +72,31 @@ def test_report_is_self_contained(tmp_path):
     assert "@import" not in page
     assert not re.search(r"""\b(src|href)\s*=\s*["']?(https?:)?//""", page)
     assert not re.search(r"https?://", page)
+
+
+def test_a_large_table_of_limits_of_detection_is_left_to_lod_tsv(monkeypatch):
+    lod = pd.DataFrame(
+        {
+            "sample": ["A", "B", "A", "B", "B"],
+            "status_del": ["negative", "low_power", "call", "negative", "negative"],
+            "status_dup": ["low_power", "low_power", "call", "suggestive", "ambiguous"],
+        }
+    )
+    monkeypatch.setattr(report, "MAX_LOD_ROWS", 4)
+    data = report._lod_data(lod, pd.DataFrame(), {"A": 0, "B": 1})
+    assert data["omitted"] == 5
+    counts = data["counts"]
+    assert counts["exons"] == [2, 3]
+    assert counts["del"] == {
+        "call": [1, 0],
+        "suggestive": [0, 0],
+        "low_power": [0, 1],
+        "ambiguous": [0, 0],
+        "negative": [1, 2],
+    }
+    assert counts["dup"]["low_power"] == [1, 1]
+    assert counts["dup"]["ambiguous"] == [0, 1]
+    json.dumps(data, allow_nan=False)
 
 
 def test_missing_numbers_must_be_converted_before_rendering():

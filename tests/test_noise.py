@@ -6,6 +6,7 @@ import math
 import numpy as np
 import pytest
 from runfactory import Cnv, simulate_depth, simulate_targets
+from scipy import stats
 
 from ifcnv.config import NoiseConfig
 from ifcnv.errors import InputError
@@ -14,9 +15,12 @@ from ifcnv.noise import (
     benjamini_hochberg,
     depth_prior,
     fit_noise,
+    leave_one_out_variance,
     log_ratio_mad,
+    moderate,
     noise_factors,
     prior_df_from_mad,
+    trim_mask,
     trimmed_variance,
     variance_p_values,
 )
@@ -50,6 +54,48 @@ def test_trimmed_variance_needs_two_values():
     assert np.isnan(variance).all()
     assert (df == 0).all()
     assert (outliers == 0).all()
+
+
+def test_leave_one_out_variance_matches_the_direct_computation():
+    rng = np.random.default_rng(31)
+    values = rng.normal(0, 1, (5, 9))
+    values[1, 4] = 12.0  # trimmed
+    values[3] = 0.0  # a zero MAD keeps every value
+    variance, df = leave_one_out_variance(values, trim=5.0)
+    keep = trim_mask(values, 5.0)
+    assert not keep[1, 4]
+    columns = np.arange(values.shape[1])
+    for row in range(len(values)):
+        for column in columns:
+            others = values[row, keep[row] & (columns != column)]
+            assert df[row, column] == len(others) - 1
+            assert variance[row, column] == pytest.approx(others.var(ddof=1), abs=1e-12)
+    # With a single other value, the variance is undefined.
+    variance, df = leave_one_out_variance(np.array([[1.0, 2.0]]))
+    assert np.isnan(variance).all()
+    assert (df == 0).all()
+
+
+def test_moderate():
+    variance = np.array([1.0, 4.0, np.nan])
+    df = np.array([10.0, 10.0, 0.0])
+    prior = np.array([1.0, 1.0, 2.0])
+    # Without a prior, each keeps its own variance, the prior's where it has none.
+    final, own, p, total = moderate(variance, df, prior, 0.0, 0.05)
+    np.testing.assert_array_equal(final, [1.0, 4.0, 2.0])
+    np.testing.assert_array_equal(own, [True, True, False])
+    assert np.isnan(p).all()
+    np.testing.assert_array_equal(total, df)
+    # With one, the posterior mean, unless the variance exceeds the prior.
+    final, own, p, total = moderate(variance, df, prior, 5.0, 0.01)
+    np.testing.assert_allclose(p[:2], stats.f.sf([1.0, 4.0], 10, 5))
+    np.testing.assert_array_equal(own, [False, False, False])
+    np.testing.assert_allclose(final, [1.0, (5 + 40) / 15, 2.0])
+    np.testing.assert_array_equal(total, [15.0, 15.0, 5.0])
+    final, own, _, total = moderate(variance, df, prior, math.inf, 0.05)
+    np.testing.assert_array_equal(own, [False, True, False])
+    np.testing.assert_allclose(final, [1.0, 4.0, 2.0])
+    np.testing.assert_array_equal(total, [math.inf, 10.0, math.inf])
 
 
 def test_log_ratio_mad_decreases_to_the_chi_square_limit():
@@ -164,6 +210,32 @@ def test_fit_noise_calibrates_z_scores():
     assert np.median(z[deleted, 1]) < -4
     assert abs(noise.autocorrelation) < 0.1
     np.testing.assert_allclose(noise.z.to_numpy() * noise.sd.to_numpy(), pon.log2_ratio)
+
+
+def test_a_member_is_not_tested_against_its_own_ratio():
+    """The variance a PoN member is tested against leaves out its own ratio
+    (leave-one-out): shifting that ratio moves its z-score by the whole shift
+    over its standard deviation, which stays, while the variance of the other
+    members takes the shift in."""
+    depth, targets, _, hyper = _noisy_run()
+    pon = select_pon(depth, targets)
+    ratio = pon.log2_ratio
+    before = fit_noise(ratio, depth, targets, pon)
+    in_pon = pon.samples["in_pon"].to_numpy(dtype=bool)
+    members = np.flatnonzero(in_pon[2:]) + 2  # not S00 (noisy) nor S01 (deletion)
+    target = int(np.flatnonzero(~hyper)[10])
+    member, others = members[0], members[1:]
+    shift = -3.5 * before.sd.iloc[target, member]
+    shifted = ratio.copy()
+    shifted.iloc[target, member] += shift
+    after = fit_noise(shifted, depth, targets, pon)
+    assert after.sd.iloc[target, member] == pytest.approx(before.sd.iloc[target, member], rel=0.01)
+    # (The prior degrees of freedom, fitted on every target, hardly move.)
+    assert after.df.iloc[target, member] == pytest.approx(before.df.iloc[target, member], rel=0.01)
+    moved = after.z.iloc[target, member] - before.z.iloc[target, member]
+    assert moved == pytest.approx(-3.5, rel=0.02)
+    rise = after.sd.iloc[target, others] / before.sd.iloc[target, others]
+    assert rise.median() > 1.05
 
 
 def test_hypervariable_targets_stand_out_from_a_narrow_prior():

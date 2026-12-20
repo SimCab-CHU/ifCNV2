@@ -36,7 +36,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
@@ -50,7 +50,7 @@ from ifcnv.errors import InputError
 from ifcnv.noise import NoiseModel
 from ifcnv.normalize import autosomal_mask
 from ifcnv.pon import PonResult
-from ifcnv.segment import CHI2_1_MEDIAN, OUTLIER_CHI2, SegmentResult, block_starts
+from ifcnv.segment import CHI2_1_MEDIAN, OUTLIER_CHI2, SegmentResult, block_starts, pair_matrix
 from ifcnv.targets import exon_of, is_sex_chromosome
 
 log = logging.getLogger(__name__)
@@ -217,16 +217,17 @@ class RunSums:
 
     The noise follows the model of the segmentation: within a block, a
     Gauss-Markov chain of standard deviations ``sigma`` with correlations
-    ``rho`` between neighbours; blocks are independent (``rho`` is 0 between
-    them). In whitened form, as in :class:`ifcnv.segment.Chain`, the first
+    ``rho`` between neighbours (one per pair, or one per pair and sample);
+    blocks are independent (``rho`` is 0 between them). In whitened form, as
+    in :class:`ifcnv.segment.Chain`, the first
     target a of a run contributes its marginal term and each next target t its
     conditional term given t - 1, so that the sums over any run come from
     cumulative sums. A run with a missing ratio or standard deviation gives NaN
     in that sample.
 
-    ``df`` gives the degrees of freedom of the variance of each target (taken
-    as known when None), from which those of the noise variance of a mean
-    come (:meth:`squares`).
+    ``df`` gives the degrees of freedom of the variance of each target, or of
+    each target in each sample (taken as known when None), from which those
+    of the noise variance of a mean come (:meth:`squares`).
     """
 
     def __init__(
@@ -239,20 +240,25 @@ class RunSums:
     ) -> None:
         x = np.asarray(x, dtype=float)
         sigma = np.broadcast_to(np.asarray(sigma, dtype=float), x.shape)
-        rho = np.asarray(rho, dtype=float).reshape(-1)
-        if len(rho) != max(len(x) - 1, 0):
-            raise ValueError("rho needs one value per pair of neighbouring targets")
+        rho = pair_matrix(rho, len(x), x.shape[1])
         if df is None:
-            inverse_df = np.zeros(len(x))
+            inverse_df = np.zeros(x.shape)
         else:
-            df = np.asarray(df, dtype=float).reshape(-1)
-            if len(df) != len(x) or not (df > 0).all():
-                raise ValueError("df needs one positive value per target")
+            df = np.asarray(df, dtype=float)
+            if df.ndim <= 1:
+                df = df.reshape(-1)
+                if len(df) != len(x):
+                    raise ValueError("df needs one value per target")
+                df = np.broadcast_to(df[:, np.newaxis], x.shape)
+            elif df.shape != x.shape:
+                raise ValueError("df needs one value per target and sample")
+            if not (df > 0).all():
+                raise ValueError("df needs positive values")
             inverse_df = 1 / df
         bad = ~(np.isfinite(x) & np.isfinite(sigma) & (sigma > 0))
         inverse = np.where(bad, 0.0, 1 / np.where(bad, 1.0, sigma))
         u = np.where(bad, 0.0, x) * inverse
-        r = rho[:, np.newaxis]
+        r = rho
         scale = np.sqrt(1 - r**2)
         c = np.zeros_like(x)
         w = np.zeros_like(x)
@@ -271,7 +277,7 @@ class RunSums:
         # (S^-1 1)_t of a target inside a run (not at either end): with the
         # whitening W, S^-1 1 = W'(W 1), and column t of W has two terms.
         self.scale = scale
-        self.inverse_df = inverse_df[:, np.newaxis]
+        self.inverse_df = inverse_df
         inside = np.zeros_like(x)
         if len(x) >= 3:
             inside[1:-1] = inverse[1:-1] * (c[1:-1] / scale[:-1] - r[1:] * c[2:] / scale[1:])
@@ -314,7 +320,7 @@ class RunSums:
         a = np.asarray(a, dtype=np.intp)
         b = np.asarray(b, dtype=np.intp)
         j = slice(None) if column is None else slice(column, column + 1)
-        alone = self.inverse[a, j] ** 4 * self.inverse_df[a]
+        alone = self.inverse[a, j] ** 4 * self.inverse_df[a, j]
         if self.shape[0] < 2:
             squares = alone
         else:
@@ -323,15 +329,14 @@ class RunSums:
             pair_b = np.maximum(b - 1, 0)
             after = np.minimum(a + 1, self.shape[0] - 1)
             first = self.inverse[a, j] * (
-                self.inverse[a, j]
-                - self.rho[pair_a, np.newaxis] * self.c[after, j] / self.scale[pair_a]
+                self.inverse[a, j] - self.rho[pair_a, j] * self.c[after, j] / self.scale[pair_a, j]
             )
-            last = self.inverse[b, j] * self.c[b, j] / self.scale[pair_b]
+            last = self.inverse[b, j] * self.c[b, j] / self.scale[pair_b, j]
             inside = self.cum_qd[pair_b, j] - self.cum_qd[a, j]
             squares = np.where(
                 (a == b)[:, np.newaxis],
                 alone,
-                first**2 * self.inverse_df[a] + last**2 * self.inverse_df[b] + inside,
+                first**2 * self.inverse_df[a, j] + last**2 * self.inverse_df[b, j] + inside,
             )
         missing = (self.cum_bad[b, j] - self.cum_bad[a, j] + self.bad[a, j]) > 0
         squares[missing] = np.nan
@@ -491,6 +496,91 @@ def offset_variance(
     return v, information, int(kept.sum())
 
 
+def offset_variances(
+    values: np.ndarray, noise: np.ndarray, min_members: int, start: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`offset_variance` of many contrasts at once: one contrast per row
+    of ``values`` and ``noise``, the PoN members in columns, and its value of
+    the offset model in ``start``.
+
+    The maximum likelihood equation is solved by bisection on the bracket of
+    :func:`offset_variance`, [0, largest square kept], to machine precision.
+
+    Returns:
+        v, its Fisher information and the number of members kept, one value
+        per row; NaN, 0 and 0 for the rows with fewer than ``min_members``
+        members, before or after the trimming.
+    """
+    values = np.asarray(values, dtype=float)
+    noise = np.asarray(noise, dtype=float)
+    n_rows = values.shape[0]
+    start = np.broadcast_to(np.asarray(start, dtype=float), (n_rows,))
+    v = np.full(n_rows, np.nan)
+    information = np.zeros(n_rows)
+    count = np.zeros(n_rows, dtype=int)
+    usable = np.isfinite(values) & np.isfinite(noise) & (noise > 0)
+    rows = np.flatnonzero(usable.sum(axis=1) >= min_members)
+    if not len(rows):
+        return v, information, count
+    usable = usable[rows]
+    squares = np.where(usable, values[rows], np.nan) ** 2
+    variances = np.where(usable, noise[rows], np.nan)
+    robust = np.nanmedian(squares, axis=1) / CHI2_1_MEDIAN - np.nanmedian(variances, axis=1)
+    first = np.maximum(np.maximum(robust, 0.0), start[rows])
+    with np.errstate(invalid="ignore"):
+        kept = usable & (squares <= OUTLIER_CHI2 * (variances + first[:, np.newaxis]))
+    enough = kept.sum(axis=1) >= min_members
+    rows, kept = rows[enough], kept[enough]
+    if not len(rows):
+        return v, information, count
+    squares = np.where(kept, squares[enough], 0.0)
+    variances = np.where(kept, variances[enough], 1.0)
+
+    def score(x: np.ndarray) -> np.ndarray:
+        total = variances + x[:, np.newaxis]
+        return np.where(kept, (squares - total) / total**2, 0.0).sum(axis=1)
+
+    low = np.zeros(len(rows))
+    high = squares.max(axis=1)
+    positive = score(low) > 0
+    for _ in range(200):
+        middle = 0.5 * (low + high)
+        if not ((middle > low) & (middle < high) & positive).any():
+            break
+        up = score(middle) > 0
+        low = np.where(up, middle, low)
+        high = np.where(up, high, middle)
+    root = np.where(positive, 0.5 * (low + high), 0.0)
+    v[rows] = root
+    information[rows] = 0.5 * np.where(kept, (variances + root[:, np.newaxis]) ** -2.0, 0.0).sum(
+        axis=1
+    )
+    count[rows] = kept.sum(axis=1)
+    return v, information, count
+
+
+def satterthwaite_dfs(
+    variance: np.ndarray, noise_squares: np.ndarray, information: np.ndarray
+) -> np.ndarray:
+    """:func:`satterthwaite_df` of many variances at once."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        spread = noise_squares + np.where(information > 0, 0.5 / information, np.inf)
+        df = np.clip(variance**2 / spread, 1.0, MAX_DF)
+    return np.where(spread > 0, df, MAX_DF)
+
+
+class UnitContrasts(NamedTuple):
+    """Contrasts of many runs of targets against the baseline of a sample
+    (:meth:`Contraster.unit_contrasts`), one value per run, as the fields of
+    :class:`Contrast`."""
+
+    level: np.ndarray
+    se: np.ndarray
+    df: np.ndarray
+    members: np.ndarray
+    uncentred: np.ndarray
+
+
 class Contraster:
     """Contrasts of sets of targets against the baseline, in one run.
 
@@ -581,41 +671,220 @@ class Contraster:
         )
         return Contrast(level_own.level - level_base.level, math.sqrt(variance), df, kept)
 
+    def unit_contrasts(
+        self, column: int, first: np.ndarray, last: np.ndarray, baseline: Ranges
+    ) -> UnitContrasts | None:
+        """:meth:`contrast` of each run [first, last] against ``baseline``
+        without that run, in sample ``column``, for many runs at once.
+
+        Each run lies within one block and has no missing value. Removing it
+        from the baseline only changes the part of the baseline in its block,
+        so the sums over the other blocks are computed once. None when a block
+        of the baseline has a missing value (use :meth:`contrast`).
+        """
+        sums = self.sums
+        first = np.asarray(first, dtype=np.intp)
+        last = np.asarray(last, dtype=np.intp)
+        n = len(first)
+        own_cw, own_cc = (values[:, 0] for values in sums.sums(first, last, column))
+        own_qd = sums.squares(first, last, column)[:, 0]
+        own_level = own_cw / own_cc
+        own_noise = 1 / own_cc
+        own_squares = own_qd / own_cc**4
+        run_first, run_last = sums.block_runs(merge_ranges(baseline))
+        if not len(run_first):
+            # No baseline: the offsets of the model are taken as known.
+            variance = own_noise + self.tau2[first, column]
+            return UnitContrasts(
+                level=own_level,
+                se=np.sqrt(variance),
+                df=satterthwaite_dfs(variance, own_squares, np.full(n, np.inf)),
+                members=np.zeros(n, dtype=int),
+                uncentred=np.ones(n, dtype=bool),
+            )
+        run_cw, run_cc = (values[:, 0] for values in sums.sums(run_first, run_last, column))
+        run_qd = sums.squares(run_first, run_last, column)[:, 0]
+        if not (np.isfinite(run_cw).all() and np.isfinite(run_qd).all()):
+            return None
+        run_block = sums.block[run_first]
+        starts = np.flatnonzero(np.concatenate([[True], run_block[1:] != run_block[:-1]]))
+        blocks = run_block[starts]
+        runs_per_block = np.diff(np.append(starts, len(run_first)))
+        cw = np.add.reduceat(run_cw, starts)
+        cc = np.add.reduceat(run_cc, starts)
+        qd = np.add.reduceat(run_qd, starts)
+        tau2 = self.tau2[sums.block_first[blocks], column]
+        omega = 1 / (1 / cc + tau2)
+        totals = np.array(
+            [
+                omega.sum(),
+                omega @ (cw / cc),
+                (omega**2) @ (1 / cc),
+                (omega**4) @ (qd / cc**4),
+            ]
+        )
+        others = self.members[self.members != column]
+        block_mean = self.block_mean[np.ix_(blocks, others)]
+        block_noise = self.block_noise[np.ix_(blocks, others)]
+        mean_total = omega @ block_mean
+        noise_total = (omega**2) @ block_noise
+        model_total = (omega**2) @ tau2
+
+        # The block of each run, and its place among the blocks of the baseline.
+        block = sums.block[first]
+        place = np.minimum(np.searchsorted(blocks, block), len(blocks) - 1)
+        in_base = blocks[place] == block
+        old_omega = np.where(in_base, omega[place], 0.0)
+        old_terms = np.where(
+            in_base,
+            [
+                old_omega,
+                old_omega * cw[place] / cc[place],
+                old_omega**2 / cc[place],
+                old_omega**4 * qd[place] / cc[place] ** 4,
+            ],
+            0.0,
+        )
+        # The runs of the baseline that each run overlaps, lo to hi - 1, all
+        # in its block; what is left of them on either side.
+        lo = np.searchsorted(run_last, first, side="left")
+        hi = np.searchsorted(run_first, last, side="right")
+        overlap = lo < hi
+        cumulative = [np.concatenate([[0.0], np.cumsum(v)]) for v in (run_cw, run_cc, run_qd)]
+        new_cw, new_cc, new_qd = (np.where(in_base, total[place], 0.0) for total in (cw, cc, qd))
+        for k, values in enumerate((new_cw, new_cc, new_qd)):
+            values -= np.where(overlap, cumulative[k][hi] - cumulative[k][lo], 0.0)
+        left = overlap & (run_first[np.minimum(lo, len(run_first) - 1)] < first)
+        right = overlap & (run_last[np.maximum(hi - 1, 0)] > last)
+        for side, a, b in (
+            (left, run_first[np.minimum(lo, len(run_first) - 1)], first - 1),
+            (right, last + 1, run_last[np.maximum(hi - 1, 0)]),
+        ):
+            rows = np.flatnonzero(side)
+            if len(rows):
+                piece_cw, piece_cc = (v[:, 0] for v in sums.sums(a[rows], b[rows], column))
+                new_cw[rows] += piece_cw
+                new_cc[rows] += piece_cc
+                new_qd[rows] += sums.squares(a[rows], b[rows], column)[:, 0]
+        removed_runs = np.where(overlap, hi - lo, 0)
+        emptied = in_base & overlap & ~left & ~right & (removed_runs == runs_per_block[place])
+        kept_block = in_base & ~emptied
+        with np.errstate(divide="ignore", invalid="ignore"):
+            new_omega = np.where(kept_block, 1 / (1 / new_cc + tau2[place]), 0.0)
+            new_terms = np.where(
+                kept_block,
+                [
+                    new_omega,
+                    new_omega * new_cw / new_cc,
+                    new_omega**2 / new_cc,
+                    new_omega**4 * new_qd / new_cc**4,
+                ],
+                0.0,
+            )
+        total, level_sum, noise_sum, squares_sum = totals[:, np.newaxis] - old_terms + new_terms
+        uncentred = ~(total > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            base_level = level_sum / total
+            base_noise = noise_sum / total**2
+            base_squares = squares_sum / total**4
+            # Weights d of the contrast: 1 - w_b on the block of the run, -w_k
+            # on the other blocks of the baseline.
+            own_block_mean = self.block_mean[np.ix_(block, others)]
+            own_block_noise = self.block_noise[np.ix_(block, others)]
+            d_own = 1 - new_omega / total
+            values = (
+                d_own[:, np.newaxis] * own_block_mean
+                - (mean_total - old_omega[:, np.newaxis] * own_block_mean) / total[:, np.newaxis]
+            )
+            noise = (d_own**2)[:, np.newaxis] * own_block_noise + (
+                noise_total - (old_omega**2)[:, np.newaxis] * own_block_noise
+            ) / (total**2)[:, np.newaxis]
+            own_tau2 = self.tau2[sums.block_first[block], column]
+            model = d_own**2 * own_tau2 + (model_total - old_omega**2 * own_tau2) / total**2
+        v, information, members = offset_variances(values, noise, self.min_members, model)
+        fallback = ~np.isfinite(v)
+        v = np.where(fallback, model, v)
+        information = np.where(fallback, np.inf, information)
+        variance = own_noise + base_noise + v
+        df = satterthwaite_dfs(variance, own_squares + base_squares, information)
+        level = own_level - base_level
+        se = np.sqrt(variance)
+        if uncentred.any():
+            alone = own_noise[uncentred] + self.tau2[first[uncentred], column]
+            level[uncentred] = own_level[uncentred]
+            se[uncentred] = np.sqrt(alone)
+            df[uncentred] = satterthwaite_dfs(
+                alone, own_squares[uncentred], np.full(int(uncentred.sum()), np.inf)
+            )
+            members[uncentred] = 0
+        return UnitContrasts(level, se, df, members, uncentred)
+
+
+def run_model(
+    ratio: pd.DataFrame,
+    pon: PonResult,
+    noise: NoiseModel,
+    segmentation: SegmentResult,
+    config: CallConfig,
+) -> tuple[RunSums, Contraster, np.ndarray]:
+    """The sums and contrasts of a run under the model of the segmentation,
+    and the degrees of freedom of the standard deviation of each ratio
+    (targets in rows, samples in columns)."""
+    sd_df = noise_df(noise)
+    sums = RunSums(
+        ratio.to_numpy(dtype=float),
+        segmentation.sigma,
+        segmentation.sample_rho,
+        segmentation.blocks,
+        sd_df,
+    )
+    in_pon = pon.samples.loc[list(ratio.columns), "in_pon"].to_numpy(dtype=bool)
+    contraster = Contraster(sums, segmentation.sample_tau2, in_pon, config.min_contrast_members)
+    return sums, contraster, sd_df
+
 
 # --- single targets -----------------------------------------------------------------
 
 
-def noise_df(noise: NoiseModel, n_targets: int) -> np.ndarray:
-    """Degrees of freedom of the standard deviation of each target: those of
-    its PoN members, plus the prior's when it is moderated (empirical Bayes,
-    section 8); the fewest over its rows (X and Y have one per dosage group);
-    between 1 and MAX_DF."""
-    table = noise.targets
-    df = table["df"].to_numpy(dtype=float)
-    prior = noise.prior_df
-    own = table["own_variance"].to_numpy(dtype=bool)
-    total = df if prior == 0 else np.where(own, df, prior + df)
-    result = np.full(n_targets, MAX_DF)
-    np.minimum.at(result, table["target"].to_numpy(dtype=np.intp), np.minimum(total, MAX_DF))
-    return np.maximum(result, 1.0)
+def noise_df(noise: NoiseModel) -> np.ndarray:
+    """Degrees of freedom of the standard deviation of each ratio (targets in
+    rows, samples in columns): those of the variance of its target, plus the
+    prior's when it is moderated (empirical Bayes, section 8), the members
+    other than itself for a PoN member; between 1 and MAX_DF (MAX_DF where
+    undefined)."""
+    df = noise.df.to_numpy(dtype=float)
+    return np.clip(np.where(np.isnan(df), MAX_DF, df), 1.0, MAX_DF)
 
 
-def deletion_residuals(
-    sums: RunSums, column: int, pieces: Ranges
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Shift of each target from the other targets of its piece.
+class PieceTerms(NamedTuple):
+    """Terms of the shift of each target from the other targets of its piece
+    (:func:`deletion_residuals`), in one sample.
 
-    Each piece is a run of targets of one block. For target i, x = mu 1 +
-    delta e_i + noise (the chain of the noise model); the generalised least
-    squares estimate of delta, with mu free, is e_i' M x / e_i' M e_i, with
-    M = Q - Q 1 1' Q / 1' Q 1 and Q the inverse covariance of the piece, and
-    its variance 1 / e_i' M e_i. The whitening W (Q = W' W) has two non-zero
-    terms per column, so that the statistics of all targets cost O(n).
-
-    Returns:
-        The rows tested (in pieces of two targets or more, without a missing
-        value), delta and its standard error.
+    Each piece is a run of targets of one block, with inverse covariance Q =
+    W' W (W, the whitening of the chain, has two non-zero terms per column).
+    For target i of a piece: ``diagonal`` = W[i, i]; ``lower`` = W[i + 1, i]
+    (0 for the last target of a piece); ``projection`` = (Q 1)_i; ``total`` =
+    1' Q 1 of its piece; ``information`` = e_i' M e_i and ``numerator`` =
+    e_i' M x, with M = Q - Q 1 1' Q / 1' Q 1. ``head`` and ``tail`` mark the
+    first and last targets of the pieces, ``usable`` the targets whose shift
+    is estimable. The limits of detection (``ifcnv.lod``) use the same terms.
     """
+
+    rows: np.ndarray
+    head: np.ndarray
+    tail: np.ndarray
+    diagonal: np.ndarray
+    lower: np.ndarray
+    projection: np.ndarray
+    total: np.ndarray
+    information: np.ndarray
+    numerator: np.ndarray
+    usable: np.ndarray
+
+
+def piece_terms(sums: RunSums, column: int, pieces: Ranges) -> PieceTerms:
+    """Terms of the targets of the pieces of two targets or more without a
+    missing value, in sample ``column`` (:class:`PieceTerms`)."""
     rows_list = []
     piece_list = []
     for k, (first, last) in enumerate(pieces):
@@ -624,7 +893,9 @@ def deletion_residuals(
             piece_list.append(np.full(last - first + 1, k))
     if not rows_list:
         empty = np.zeros(0)
-        return np.zeros(0, dtype=np.intp), empty, empty
+        flags = np.zeros(0, dtype=bool)
+        rows = np.zeros(0, dtype=np.intp)
+        return PieceTerms(rows, flags, flags, empty, empty, empty, empty, empty, empty, flags)
     rows = np.concatenate(rows_list)
     piece = np.concatenate(piece_list)
     head = np.concatenate([[True], piece[1:] != piece[:-1]])
@@ -639,20 +910,45 @@ def deletion_residuals(
     residual = w - c * (total_cw / total_cc)[index]
     # W[i, i]: the coefficient of x_i in its own whitened term; W[i + 1, i]: in
     # the next one.
-    rho_before = np.where(head, 0.0, sums.rho[np.maximum(rows - 1, 0)])
-    rho_after = np.where(tail, 0.0, sums.rho[np.minimum(rows, len(sums.rho) - 1)])
+    rho_before = np.where(head, 0.0, sums.rho[np.maximum(rows - 1, 0), column])
+    rho_after = np.where(tail, 0.0, sums.rho[np.minimum(rows, len(sums.rho) - 1), column])
     diagonal = inverse / np.sqrt(1 - rho_before**2)
     lower = -rho_after * inverse / np.sqrt(1 - rho_after**2)
     residual_next = np.where(tail, 0.0, np.roll(residual, -1))
     c_next = np.where(tail, 0.0, np.roll(c, -1))
     numerator = diagonal * residual + lower * residual_next
     projection = diagonal * c + lower * c_next
-    information = diagonal**2 + lower**2 - projection**2 / total_cc[index]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        delta = numerator / information
-        se = 1 / np.sqrt(information)
+    total = total_cc[index]
+    information = diagonal**2 + lower**2 - projection**2 / total
     usable = information > 1e-12 * (diagonal**2 + lower**2)
-    return rows[usable], delta[usable], se[usable]
+    return PieceTerms(
+        rows, head, tail, diagonal, lower, projection, total, information, numerator, usable
+    )
+
+
+def deletion_residuals(
+    sums: RunSums, column: int, pieces: Ranges
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Shift of each target from the other targets of its piece.
+
+    Each piece is a run of targets of one block. For target i, x = mu 1 +
+    delta e_i + noise (the chain of the noise model); the generalised least
+    squares estimate of delta, with mu free, is e_i' M x / e_i' M e_i, with
+    M = Q - Q 1 1' Q / 1' Q 1 and Q the inverse covariance of the piece, and
+    its variance 1 / e_i' M e_i. The whitening W (Q = W' W) has two non-zero
+    terms per column, so that the statistics of all targets cost O(n)
+    (:func:`piece_terms`).
+
+    Returns:
+        The rows tested (in pieces of two targets or more, without a missing
+        value), delta and its standard error.
+    """
+    terms = piece_terms(sums, column, pieces)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        delta = terms.numerator / terms.information
+        se = 1 / np.sqrt(terms.information)
+    usable = terms.usable
+    return terms.rows[usable], delta[usable], se[usable]
 
 
 # --- copy-number states ----------------------------------------------------------------
@@ -670,6 +966,22 @@ class State:
     label: str
     neutral: bool
     intermediate: bool
+
+
+def normal_copy_number(sex_chromosome: bool, x_group: str) -> int:
+    """Normal copy number of a target in a sample: 1 on the sex chromosomes of
+    a sample of the low X dosage group, 2 otherwise."""
+    return 1 if sex_chromosome and x_group == "low" else 2
+
+
+def neutral_band(ploidy: int, config: CallConfig) -> tuple[float, float]:
+    """Germline profile: the log2 levels that :func:`germline_state` calls
+    neutral, [low, high], within ``intermediate_copies`` of the normal copy
+    number ``ploidy``, once their 95 % confidence interval excludes 0 (always
+    the case for a significant test when alpha / (6 K) < 0.025, K being the
+    number of tests)."""
+    margin = config.intermediate_copies
+    return math.log2((ploidy - margin) / ploidy), math.log2((ploidy + margin) / ploidy)
 
 
 def germline_state(level: float, se: float, df: float, ploidy: int, config: CallConfig) -> State:
@@ -837,6 +1149,8 @@ class CallResult:
             multiple tests.
         bounds: Positions, in the target table, of the first and last targets
             of each call (one row per row of ``calls``).
+        baselines: Targets of the baseline of each sample (its neutral
+            autosomal targets), as ranges of positions in the target table.
     """
 
     calls: pd.DataFrame
@@ -844,6 +1158,7 @@ class CallResult:
     samples: pd.DataFrame
     genes: pd.DataFrame
     bounds: np.ndarray
+    baselines: Mapping[str, Ranges] = field(default_factory=dict)
 
 
 def _test_levels(
@@ -950,11 +1265,8 @@ def call_run(
     if unknown:
         log.warning("Purity given for samples not in the run: %s", ", ".join(unknown))
 
-    values = ratio.to_numpy(dtype=float)
-    sd_df = noise_df(noise, len(targets))
-    sums = RunSums(values, segmentation.sigma, segmentation.rho, segmentation.blocks, sd_df)
+    sums, contraster, sd_df = run_model(ratio, pon, noise, segmentation, config)
     in_pon = pon.samples.loc[samples, "in_pon"].to_numpy(dtype=bool)
-    contraster = Contraster(sums, segmentation.sample_tau2, in_pon, config.min_contrast_members)
     factors = noise.factors.reindex(samples).to_numpy(dtype=float)
     x_groups = pon.samples.loc[samples, "x_group"].astype(str).to_numpy()
     chrom = targets["chrom"].to_numpy()
@@ -973,7 +1285,7 @@ def call_run(
     test_values["offset_members"] = np.zeros(len(segments), dtype=int)
 
     def ploidy(row: int, column: int) -> int:
-        return 1 if sex[row] and x_groups[column] == "low" else 2
+        return normal_copy_number(bool(sex[row]), x_groups[column])
 
     def state(level: float, se: float, df: float, row: int, column: int) -> State:
         if config.profile == "germline":
@@ -985,6 +1297,7 @@ def call_run(
     call_rows: list[dict] = []
     sample_rows: list[dict] = []
     gene_rows: list[dict] = []
+    baselines: dict[str, Ranges] = {}
     alpha = config.alpha
     genes = _region_ranges(targets)
     for column, name in enumerate(samples):
@@ -1026,6 +1339,7 @@ def call_run(
             contraster, column, bounds, autosomal, initial, config
         )
         significant = p_adjusted < alpha
+        baselines[name] = neutral
         if not converged:
             sample_flags.append("unstable")
         autosomal_count = sum(
@@ -1108,7 +1422,7 @@ def call_run(
             # deviation, which Bonferroni over hundreds of targets takes far in
             # the tail.
             z = delta / se
-            df_single = sd_df[tested]
+            df_single = sd_df[tested, column]
             p_single = np.minimum(1.0, ALPHA_PARTS * n_tests * 2 * stats.t.sf(np.abs(z), df_single))
             for k in np.flatnonzero(p_single < alpha):
                 row = int(tested[k])
@@ -1207,7 +1521,12 @@ def call_run(
         int(((sample_table["calls"] > 0) & sample_table["in_pon"]).sum()),
     )
     return CallResult(
-        calls=calls, segments=segment_table, samples=sample_table, genes=gene_table, bounds=bounds
+        calls=calls,
+        segments=segment_table,
+        samples=sample_table,
+        genes=gene_table,
+        bounds=bounds,
+        baselines=baselines,
     )
 
 

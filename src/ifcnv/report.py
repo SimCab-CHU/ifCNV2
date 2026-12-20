@@ -8,6 +8,7 @@ offline, from a disk or an attachment, and shows what the TSV files hold:
 - the profile of each sample: log2 ratios of its targets against its baseline,
   its segments and its calls;
 - the targets of a call (or of a gene) in every sample of the run;
+- the limits of detection of the exons of each sample (germline profile);
 - quality control: samples and targets left out, panel of normals, noise;
 - provenance: version, command line, inputs and settings.
 
@@ -47,6 +48,14 @@ SCRIPT = "report.js"
 #: Decimals kept in the embedded matrices: log2 ratios and z-scores.
 RATIO_DECIMALS = 3
 Z_DECIMALS = 1
+
+#: Most rows of the table of limits of detection that the page embeds (about
+#: 12 MB). Past it, the page gives the number of exons of each sample in each
+#: status, and the rows are in ``lod.tsv`` only.
+MAX_LOD_ROWS = 100_000
+
+#: Statuses of an exon in the table of limits of detection (``ifcnv.lod``).
+LOD_STATUSES = ("call", "suggestive", "low_power", "ambiguous", "negative")
 
 _PLACEHOLDER = re.compile(r"\{\{(TITLE|STYLE|DATA|SCRIPT)\}\}")
 
@@ -126,6 +135,7 @@ def report_data(
     record: Mapping[str, Any],
     target_config: TargetConfig,
     run_name: str,
+    lod: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Everything the page shows, as JSON-ready lists (columns, not rows).
 
@@ -141,6 +151,7 @@ def report_data(
         record: The provenance record of the run.
         target_config: How target names give genes and exons.
         run_name: Name of the run shown in the title.
+        lod: Limits of detection of the exons (``ifcnv.lod``), if computed.
     """
     ratio = pon.log2_ratio
     samples = list(ratio.columns)
@@ -179,6 +190,7 @@ def report_data(
             "argv": list(record.get("argv", [])),
             "profile": record.get("parameters", {}).get("call", {}).get("profile"),
             "alpha": record.get("parameters", {}).get("call", {}).get("alpha"),
+            "lod_level": record.get("parameters", {}).get("call", {}).get("lod_level"),
             "thresholds": record.get("parameters", {}).get("call", {}).get("thresholds"),
             "filters": list(FILTER_FLAGS),
             "targets_total": len(qc_targets),
@@ -259,8 +271,62 @@ def report_data(
                 "median_count": _numbers(left_out["median_count"], digits=1),
             },
         },
+        "lod": None if lod is None else _lod_data(lod, targets, position),
         "record": _finite(json.loads(json.dumps(record, default=str))),
     }
+
+
+def _lod_data(
+    lod: pd.DataFrame, targets: pd.DataFrame, position: Mapping[str, int]
+) -> dict[str, Any]:
+    """Columns of the table of limits of detection, with the position of the
+    first target of each exon in the target table; past ``MAX_LOD_ROWS``
+    rows, the number of rows and the counts of each sample by status."""
+    if len(lod) > MAX_LOD_ROWS:
+        return {"omitted": len(lod), "counts": _lod_counts(lod, position)}
+    keys = zip(
+        targets["chrom"].astype(str), targets["start"], targets["name"].astype(str), strict=True
+    )
+    row_of = {key: row for row, key in reversed(list(enumerate(keys)))}
+    first = [
+        row_of[(str(c), s, str(n))]
+        for c, s, n in zip(lod["chrom"], lod["start"], lod["first_target"], strict=True)
+    ]
+    return {
+        "sample": [position[s] for s in lod["sample"]],
+        "first": first,
+        "gene": _texts(lod["gene"]),
+        "exon": _texts(lod["exon"]),
+        "targets": _numbers(lod["targets"], digits=0),
+        "call": _texts(lod["call"]),
+        "power_del": _numbers(lod["power_del"], digits=3),
+        "power_dup": _numbers(lod["power_dup"], digits=3),
+        "lod_del": _numbers(lod["lod_del"], digits=2),
+        "lod_dup": _numbers(lod["lod_dup"], digits=2),
+        "limit_del": _texts(lod["limit_del"]),
+        "limit_dup": _texts(lod["limit_dup"]),
+        "log2": _numbers(lod["log2_ratio"], digits=3),
+        "se": _numbers(lod["se"], digits=3),
+        "lr_del": _numbers(lod["log10_lr_del"], digits=2),
+        "lr_dup": _numbers(lod["log10_lr_dup"], digits=2),
+        "status_del": _texts(lod["status_del"]),
+        "status_dup": _texts(lod["status_dup"]),
+        "flags": [_flags(text) for text in lod["flags"]],
+    }
+
+
+def _lod_counts(lod: pd.DataFrame, position: Mapping[str, int]) -> dict[str, Any]:
+    """Exons of each sample (by position) and their number in each status,
+    for deletions and duplications."""
+    index = np.array([position[s] for s in lod["sample"]], dtype=np.intp)
+    n = len(position)
+    counts: dict[str, Any] = {"exons": np.bincount(index, minlength=n).tolist()}
+    for kind in ("del", "dup"):
+        status = lod[f"status_{kind}"].astype(str).to_numpy()
+        counts[kind] = {
+            name: np.bincount(index[status == name], minlength=n).tolist() for name in LOD_STATUSES
+        }
+    return counts
 
 
 def render_report(data: Mapping[str, Any]) -> str:

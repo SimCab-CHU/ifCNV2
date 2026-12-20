@@ -39,7 +39,9 @@ then works on the count matrix of one run:
    The samples that score above `--pon-threshold` (0.5) are left out; the
    others are the reference of the run.
 4. **Noise model.** The variance of each target among the panel of normals,
-   moderated by empirical Bayes, times a noise factor per sample.
+   moderated by empirical Bayes, times a noise factor per sample. A sample of
+   the panel of normals is tested against the variance of the other members,
+   so that its own CNVs cannot hide in it.
 5. **Segmentation.** Each sample is cut into runs of consecutive targets that
    share one log2 ratio. The model allows for noise correlated between
    neighbouring targets, and for gene offsets: a block of targets less than
@@ -51,6 +53,11 @@ then works on the count matrix of one run:
    A significant change gets an integer copy number (germline profile) or a
    class (somatic profile), and flags. Adjacent calls in the same state are
    merged.
+7. **Limits of detection** (germline profile). For each exon of each sample,
+   the probability that a deletion or a duplication of one copy of that exon
+   would have been called, the copy number called with a probability of 95 %,
+   and a likelihood ratio of the observed level: what a negative result rules
+   out, exon by exon.
 
 The results are written as tables, one VCF file per sample and an HTML
 report (see [Outputs](#outputs)). The choices, and the references behind
@@ -126,10 +133,12 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
   is given. Write `--thresholds=-1.1,-0.25,0.2,0.7` with `=`, as the value
   starts with a minus sign.
 - `--alpha` (0.05) is the probability that a sample without CNV gets a call.
-  In simulations, it holds for the samples of the panel of normals, while
-  those outside it get 4 to 9 times as many false calls (`docs/design.md`,
-  section 10).
-- `--no-report` skips the HTML report, and `--no-vcf` the VCF files.
+  In simulations, samples get about twice as many false calls, inside the
+  panel of normals and outside it alike (`docs/design.md`, section 10).
+- `--no-report` skips the HTML report, `--no-vcf` the VCF files, and
+  `--no-lod` the limits of detection. `--lod-level` (0.95) sets the
+  probability of detection that defines a limit of detection and a negative
+  exon.
 - `ifcnv call -h` lists the other options.
 
 ## Outputs
@@ -138,23 +147,26 @@ ifcnv call -c run42/counts.tsv -o run42/ --profile germline --fasta genome.fa --
 
 | File | Content |
 |---|---|
-| `report.html` | The run in one page, to read in a browser: the calls with their filters, the profile of each sample, the targets of a call in every sample of the run, quality control and provenance (see below) |
+| `report.html` | The run in one page, to read in a browser: the calls with their filters, the profile of each sample, its exons that are not negative, the targets of a call in every sample of the run, quality control and provenance (see below) |
 | `calls.tsv` | One row per call: sample, coordinates, first and last target, genes and exons, log2 ratio against the baseline of the sample with its standard error, t-statistic and degrees of freedom, adjusted p-value, copy number with its 95 % interval (germline) or class (somatic), flags |
 | `vcf/<sample>.vcf` | The calls of each sample in VCF 4.4 (`<DEL>`, `<DUP>`); the flags that put a call in doubt are its filters |
 | `genes.tsv` | Level of every gene in every sample |
-| `samples.tsv` | Baseline, tests and flags of each sample |
+| `lod.tsv` | Germline profile: one row per sample and exon, with the probability that a one-copy deletion or duplication of the exon would be called (`power_del`, `power_dup`), the limits of detection in copies, the log2 ratio of the exon against the baseline, the likelihood ratios (log10, positive values favour the normal copy number) and a status: `call`, `suggestive`, `low_power`, `ambiguous` or `negative` (`docs/design.md`, section 12) |
+| `samples.tsv` | Baseline, tests and flags of each sample, and its numbers of exons evaluated, negative for a deletion, negative for a duplication and suggestive of a change |
 | `segments.tsv` | Segments of each sample: log2 ratio, standard error (gene offsets included), t-statistic and test against the baseline |
 | `pon.tsv` | Features and anomaly score of each sample, whether it is in the panel of normals, its noise factor and its number of breakpoints |
 | `qc_targets.tsv`, `qc_samples.tsv` | Status of each target and sample, and why it was left out |
-| `log2_depth.tsv`, `log2_ratio.tsv`, `z_score.tsv` | Normalised log2 depths, log2 ratios to the panel of normals, and these ratios divided by their standard deviation |
-| `noise_targets.tsv`, `correlation.tsv`, `offsets.tsv` | Noise of each target, correlation between neighbouring targets, and standard deviation of the offset of each gene |
+| `log2_depth.tsv`, `log2_ratio.tsv`, `z_score.tsv` | Normalised log2 depths, log2 ratios to the panel of normals, and these ratios divided by their standard deviation (for a member of the panel of normals, the standard deviation of the other members) |
+| `noise_targets.tsv`, `correlation.tsv`, `offsets.tsv` | Noise of each target, correlation between neighbouring targets (both over all the members of the panel of normals), and standard deviation of the offset of each gene |
 | `provenance_call.json` | Version, command line, settings, input files (with the SHA-256 of the count matrix), dependencies and summary results |
 
 `report.html` holds its data and its code: it needs no network and no other
-file, so it can be attached or archived with the run. It weighs 0.2 MB for
+file, so it can be attached or archived with the run. It weighs 0.5 MB for
 the example run of ifCNV 0.2 (22 samples, 387 targets) and 12 MB for 48
 samples and 20,000 targets, and opens in under a second in Chromium, the only
-browser it has been tested in. The values it shows come from the files
+browser it has been tested in. Past 100,000 rows (samples × exons), the
+table of limits of detection stays in `lod.tsv`, and the report gives the
+number of exons of each sample in each status. The values it shows come from the files
 below, which keep full precision (`docs/design.md`, section 11).
 
 Flags of the calls:
@@ -173,15 +185,23 @@ Flags of the calls:
 
 ## Limits
 
-In the simulations of `docs/design.md` (section 10), at `--alpha 0.05`:
+In the simulations of `docs/design.md` (sections 10 and 12), at
+`--alpha 0.05`, in runs of 12 to 48 samples:
 
-- A loss of one copy is found in 49 % (one target) to 98 % (ten targets) of
-  cases in runs of 12 and 24 samples, and in 84 to 98 % in runs of 48.
-- A gain of one copy is harder to find: 10 to 68 % in runs of 12 and 24, and 28
-  to 83 % in runs of 48.
-- Samples outside the panel of normals get 4 to 9 times as many false calls as
-  those inside it.
+- A loss of one copy is found in 93 to 98 % of cases, from one target to a
+  whole gene.
+- A gain of one copy is harder to find: 36 to 77 %.
+- A sample without CNV gets a call in 9 to 10 % of cases, about twice
+  `--alpha`. Half of these calls come from single targets: the noise model
+  gives the variance of a target more degrees of freedom than it has when
+  gene offsets are large.
 - Gene offsets as large as the change hide it.
+- Of the exons whose deletion or duplication would be called with a
+  probability of 95 % or more (`lod.tsv`), 98 % were found, and no exon
+  with a missed CNV was `negative`. Between 50 and 99 %, the probability is
+  optimistic, by up to 0.12: 0.92 predicted for 0.80 found between 0.9 and
+  0.95. By chance, 0.5 to 1 % of the exons are `suggestive` of each change
+  in the runs we looked at (at most 1.6 % in theory).
 
 These panels are simulated: the method has not yet been validated on samples
 with known CNVs.

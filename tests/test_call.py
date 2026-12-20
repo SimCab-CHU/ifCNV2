@@ -24,6 +24,7 @@ from ifcnv.call import (
     merge_ranges,
     noise_df,
     offset_variance,
+    offset_variances,
     overlapping_names,
     purity_corrected,
     read_annotation,
@@ -96,6 +97,29 @@ def test_run_sums_are_generalised_least_squares():
     assert np.isfinite(cw[1]).all()
 
 
+def test_run_sums_with_correlations_and_df_per_sample():
+    x, sigma, _, blocks = chain_run(seed=6)
+    rng = np.random.default_rng(6)
+    rho = rng.uniform(0.1, 0.8, (len(x) - 1, x.shape[1]))
+    rho[6] = 0.0  # between the blocks
+    df = rng.uniform(3, 30, x.shape)
+    sums = RunSums(x, sigma, rho, blocks, df)
+    a, b = np.array([0, 2, 7, 9]), np.array([6, 5, 11, 9])
+    cw, cc = sums.sums(a, b)
+    squares = sums.squares(a, b)
+    for j in range(x.shape[1]):
+        alone = RunSums(x[:, [j]], sigma[:, [j]], rho[:, j], blocks, df[:, j])
+        cw1, cc1 = alone.sums(a, b)
+        np.testing.assert_allclose(cw[:, j], cw1[:, 0])
+        np.testing.assert_allclose(cc[:, j], cc1[:, 0])
+        np.testing.assert_allclose(squares[:, j], alone.squares(a, b)[:, 0])
+        np.testing.assert_allclose(sums.squares(a, b, column=j)[:, 0], squares[:, j])
+    with pytest.raises(ValueError, match="df needs"):
+        RunSums(x, sigma, rho, blocks, df[:, :2])
+    with pytest.raises(ValueError, match="rho needs"):
+        RunSums(x, sigma, rho[:, :2], blocks)
+
+
 def test_noise_squares_match_the_dense_computation():
     x, sigma, rho, blocks = chain_run(seed=4)
     df = np.random.default_rng(5).uniform(5, 40, len(x))
@@ -122,20 +146,11 @@ def test_noise_squares_match_the_dense_computation():
 
 
 def test_noise_df():
-    table = pd.DataFrame(
-        {
-            "target": [0, 1, 2, 2],
-            "df": [10.0, 10.0, 5.0, 8.0],
-            "own_variance": [False, True, False, False],
-        }
-    )
-    # Moderated variances add the prior's df, except hypervariable targets;
-    # X and Y targets keep the fewest of their rows; a target without a row is
-    # taken as known.
-    model = SimpleNamespace(targets=table, prior_df=4.0)
-    np.testing.assert_array_equal(noise_df(model, 4), [14.0, 10.0, 9.0, MAX_DF])
-    model = SimpleNamespace(targets=table, prior_df=0.0)
-    np.testing.assert_array_equal(noise_df(model, 3), [10.0, 10.0, 5.0])
+    # One value per ratio, from the noise model; a ratio without one is taken
+    # as known, and the values stay between 1 and MAX_DF.
+    df = pd.DataFrame([[14.0, np.nan], [0.5, 2e7], [9.0, 16.0]])
+    model = SimpleNamespace(df=df)
+    np.testing.assert_array_equal(noise_df(model), [[14.0, MAX_DF], [1.0, MAX_DF], [9.0, 16.0]])
 
 
 def test_satterthwaite_df():
@@ -251,6 +266,65 @@ def test_contrast_with_the_offset_model():
     assert alone.uncentred
     assert alone.level == pytest.approx(cw_b[0, 0] / cc_b[0, 0])
     assert alone.se == pytest.approx(math.sqrt(1 / cc_b[0, 0] + 0.01))
+
+
+def test_offset_variances_match_one_contrast_at_a_time():
+    rng = np.random.default_rng(11)
+    noise = rng.uniform(0.002, 0.02, (40, 12))
+    values = rng.normal(0, np.sqrt(noise + rng.uniform(0, 0.02, (40, 1))))
+    values[3, 0] = 2.0  # a member with a CNV, left out
+    values[5] = rng.normal(0, np.sqrt(noise[5]))  # no offsets: v at or near 0
+    values[7, :9] = np.nan  # too few members
+    start = rng.uniform(0, 0.01, 40)
+    v, information, kept = offset_variances(values, noise, 5, start)
+    for row in range(40):
+        one = offset_variance(values[row], noise[row], 5, start=start[row])
+        if one is None:
+            assert math.isnan(v[row])
+            assert information[row] == 0
+            assert kept[row] == 0
+            continue
+        assert v[row] == pytest.approx(one[0], abs=1e-11)
+        assert information[row] == pytest.approx(one[1], rel=1e-8)
+        assert kept[row] == one[2]
+    assert math.isnan(v[7])
+    assert kept[3] == 11
+
+
+def test_unit_contrasts_match_one_contrast_at_a_time():
+    x, sigma, rho, blocks = chain_run(seed=8, n=30, columns=8)
+    blocks = np.repeat([0, 1, 2, 3], [7, 9, 6, 8])
+    rho[[6, 15, 21]] = 0.0
+    df = np.random.default_rng(8).uniform(8, 40, x.shape)
+    tau2 = np.repeat([0.004, 0.01, 0.0, 0.02], [7, 9, 6, 8])[:, np.newaxis] * np.ones(8)
+    contraster = Contraster(RunSums(x, sigma, rho, blocks, df), tau2, np.ones(8, bool), 5)
+    units = [(0, 1), (2, 2), (3, 6), (7, 9), (10, 15), (16, 16), (17, 21), (22, 24), (25, 29)]
+    first, last = (np.array(side) for side in zip(*units, strict=True))
+    baselines = [
+        [(0, 29)],
+        # Holes inside units and runs that units straddle.
+        [(0, 4), (6, 12), (14, 16), (18, 29)],
+        # Block 2 is the unit (16, 16) alone; block 0 is outside the baseline.
+        [(9, 13), (16, 16), (25, 29)],
+        # The baseline is one unit: no baseline is left without it.
+        [(22, 24)],
+        [],
+    ]
+    for column in (0, 5):
+        for baseline in baselines:
+            fast = contraster.unit_contrasts(column, first, last, baseline)
+            for u, (a, b) in enumerate(units):
+                slow = contraster.contrast(column, [(a, b)], subtract_ranges(baseline, [(a, b)]))
+                assert fast.level[u] == pytest.approx(slow.level, rel=1e-9, abs=1e-12)
+                assert fast.se[u] == pytest.approx(slow.se, rel=1e-9)
+                assert fast.df[u] == pytest.approx(slow.df, rel=1e-8)
+                assert fast.members[u] == slow.members
+                assert fast.uncentred[u] == slow.uncentred
+    assert contraster.unit_contrasts(0, first, last, [(22, 24)]).uncentred[7]
+    # A missing value in the baseline: one contrast at a time.
+    x[12, 0] = np.nan
+    missing = Contraster(RunSums(x, sigma, rho, blocks, df), tau2, np.ones(8, bool), 5)
+    assert missing.unit_contrasts(0, first, last, [(0, 29)]) is None
 
 
 def test_germline_states():

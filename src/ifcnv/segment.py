@@ -146,6 +146,35 @@ def pair_correlations(z: np.ndarray, clip: float) -> np.ndarray:
     return r
 
 
+def leave_one_out_pair_correlations(z: np.ndarray, clip: float) -> np.ndarray:
+    """For each pair of neighbouring rows and each column, the correlation of
+    :func:`pair_correlations` over the other columns (pairs in rows, columns
+    in columns); NaN when undefined."""
+    z = np.clip(np.asarray(z, dtype=float), -clip, clip)
+    m = z.shape[1]
+    out = np.full((max(len(z) - 1, 0), m), np.nan)
+    if m < 3 or len(z) < 2:
+        return out
+    # Centred on the means of all columns: the correlation does not move, and
+    # the sums keep their precision.
+    a = z[:-1] - z[:-1].mean(axis=1, keepdims=True)
+    b = z[1:] - z[1:].mean(axis=1, keepdims=True)
+    n = m - 1
+    sa = a.sum(axis=1, keepdims=True) - a
+    sb = b.sum(axis=1, keepdims=True) - b
+    saa = (a * a).sum(axis=1, keepdims=True) - a * a
+    sbb = (b * b).sum(axis=1, keepdims=True) - b * b
+    sab = (a * b).sum(axis=1, keepdims=True) - a * b
+    var_a = saa - sa**2 / n
+    var_b = sbb - sb**2 / n
+    # When the other columns of a row are (nearly) constant, its variance is
+    # lost in the rounding of the difference: undefined.
+    defined = (var_a > 1e-10 * saa) & (var_b > 1e-10 * sbb)
+    scale = np.sqrt(np.where(defined, var_a * var_b, 1.0))
+    out = np.where(defined, (sab - sa * sb / n) / scale, np.nan)
+    return np.clip(out, -1.0, 1.0)
+
+
 @dataclass(frozen=True)
 class CorrelationModel:
     """Correlation between neighbouring targets.
@@ -165,11 +194,15 @@ class CorrelationModel:
             deviation of the true correlations between its pairs, on Fisher's z
             scale) and ``weight`` (of a pair's own estimate against the pooled
             one).
+        sample_rho: ``rho`` for each sample (pairs in rows, samples in
+            columns): a PoN member's leaves out its own z-scores, with the
+            pooled correlations and spreads of the run.
     """
 
     rho: np.ndarray
     pairs: pd.DataFrame
     classes: pd.DataFrame
+    sample_rho: np.ndarray
 
 
 def fit_correlation(
@@ -184,6 +217,13 @@ def fit_correlation(
     the true values between pairs is what the observed spread exceeds it by.
     Pairs whose estimate is unreliable (fewer than ``config.min_pair_members``
     members) get the pooled value. Correlations are kept in [0, max_rho].
+
+    A PoN member is tested against correlations estimated without it: its
+    own r of each pair leaves out its z-scores (m - 1 members), and is moved
+    towards the same pooled correlation, with the same spread
+    (``sample_rho``). Otherwise a CNV of the member, which moves its z-scores
+    together at the CNV and apart at its ends, would shift the correlations
+    of its own pairs.
     """
     z = np.asarray(z, dtype=float)
     in_pon = np.asarray(in_pon, dtype=bool)
@@ -199,8 +239,11 @@ def fit_correlation(
     raw = pair_correlations(members, config.clip) if n > 1 else np.zeros(0)
     sampling = 1 / (m - 3) if m >= config.min_pair_members else math.inf
     clipped = np.clip(members, -config.clip, config.clip)
+    member_raw = leave_one_out_pair_correlations(members, config.clip)
+    member_sampling = 1 / (m - 4) if m - 1 >= config.min_pair_members else math.inf
 
     rho = np.zeros(max(n - 1, 0))
+    member_rho = np.zeros((max(n - 1, 0), m))
     rows = []
     for g, (low, high) in enumerate(ranges):
         in_group = groups == g
@@ -220,6 +263,15 @@ def fit_correlation(
         weight = spread2 / (spread2 + sampling) if math.isfinite(sampling) else 0.0
         shrunk = np.where(np.isfinite(own), centre + weight * (own - centre), centre)
         rho[in_group] = np.tanh(shrunk)
+        member_weight = (
+            spread2 / (spread2 + member_sampling) if math.isfinite(member_sampling) else 0.0
+        )
+        member_own = np.arctanh(np.clip(member_raw[in_group], -0.999, 0.999))
+        member_rho[in_group] = np.tanh(
+            np.where(
+                np.isfinite(member_own), centre + member_weight * (member_own - centre), centre
+            )
+        )
         rows.append(
             {
                 "distance": distance_label(low, high),
@@ -231,6 +283,10 @@ def fit_correlation(
         )
     rho = np.clip(rho, 0.0, config.max_rho)
     rho[~np.isfinite(gaps)] = 0.0
+    member_rho = np.clip(member_rho, 0.0, config.max_rho)
+    member_rho[~np.isfinite(gaps)] = 0.0
+    sample_rho = np.repeat(rho[:, np.newaxis], z.shape[1], axis=1)
+    sample_rho[:, in_pon] = member_rho
 
     labels = np.array([distance_label(*r) for r in ranges], dtype=object)
     same = np.flatnonzero(np.isfinite(gaps))
@@ -248,7 +304,7 @@ def fit_correlation(
         columns=list(PAIR_COLUMNS),
     )
     classes = pd.DataFrame(rows, columns=list(CLASS_COLUMNS))
-    return CorrelationModel(rho=rho, pairs=pairs, classes=classes)
+    return CorrelationModel(rho=rho, pairs=pairs, classes=classes, sample_rho=sample_rho)
 
 
 def effective_targets(rho: np.ndarray) -> float:
@@ -262,12 +318,29 @@ def effective_targets(rho: np.ndarray) -> float:
 # --- statistics of segments along one chromosome --------------------------------
 
 
+def pair_matrix(rho: np.ndarray, n: int, columns: int) -> np.ndarray:
+    """Correlations of the n - 1 pairs of neighbours of n targets, one per
+    pair (shared by the columns) or one per pair and column, as a matrix
+    (pairs in rows)."""
+    rho = np.asarray(rho, dtype=float)
+    pairs = max(n - 1, 0)
+    if rho.ndim <= 1:
+        rho = rho.reshape(-1)
+        if len(rho) != pairs:
+            raise ValueError("rho needs one value per pair of neighbouring targets")
+        return np.broadcast_to(rho[:, np.newaxis], (pairs, columns))
+    if rho.shape != (pairs, columns):
+        raise ValueError("rho needs one value per pair of neighbouring targets and column")
+    return rho
+
+
 class Chain:
     """Generalised least squares statistics of the segments of one chromosome.
 
     The noise of ``x`` (targets in rows, profiles in columns) is a Gauss-Markov
     chain with standard deviations ``sigma`` and correlations ``rho`` between
-    neighbours. The likelihood of a segment [s, e] with level d factorises
+    neighbours (one per pair, or one per pair and column). The likelihood of a
+    segment [s, e] with level d factorises
     into the marginal term of its first target and one conditional term per
     following target. In whitened form, with u = x / sigma,
 
@@ -301,9 +374,7 @@ class Chain:
             x = x[:, np.newaxis]
         n = len(x)
         sigma = np.broadcast_to(np.asarray(sigma, dtype=float).reshape(n, -1), x.shape)
-        rho = np.asarray(rho, dtype=float).reshape(-1)
-        if len(rho) != max(n - 1, 0):
-            raise ValueError("rho needs one value per pair of neighbouring targets")
+        rho = pair_matrix(rho, n, x.shape[1])
         if blocks is None:
             block = np.zeros(n, dtype=np.intp)
         else:
@@ -311,11 +382,11 @@ class Chain:
             if len(labels) != n:
                 raise ValueError("blocks needs one label per target")
             same = labels[1:] == labels[:-1]
-            rho = np.where(same, rho, 0.0)
+            rho = np.where(same[:, np.newaxis], rho, 0.0)
             block = np.concatenate([[0], np.cumsum(~same)]).astype(np.intp)
         inverse = 1 / sigma
         u = x * inverse
-        r = rho[:, np.newaxis]
+        r = rho
         scale = np.sqrt(1 - r**2)
         c = np.zeros_like(x)
         w = np.zeros_like(x)
@@ -333,9 +404,10 @@ class Chain:
         self.cum_cw = np.cumsum(c * w, axis=0)
         self.cum_cc = np.cumsum(c * c, axis=0)
         self.cum_ww = np.cumsum(w * w, axis=0)
-        #: Cost of a breakpoint just before each target: the log-determinant of
-        #: the covariance rises by -log(1 - rho^2) when the chain is cut there.
-        self.cut_cost = np.concatenate([[0.0], -np.log1p(-(rho**2))])
+        #: Cost of a breakpoint just before each target (rows) in each column:
+        #: the log-determinant of the covariance rises by -log(1 - rho^2) when
+        #: the chain is cut there.
+        self.cut_cost = np.concatenate([np.zeros((1, x.shape[1])), -np.log1p(-(rho**2))])
         tau2 = np.asarray(tau2, dtype=float)
         self.tau2 = np.broadcast_to(tau2.reshape(n, -1) if tau2.ndim else tau2, x.shape)
         self.block = block
@@ -457,7 +529,7 @@ def optimal_partition(chain: Chain, penalty: float) -> list[list[tuple[int, int]
     last = np.zeros((n + 1, m), dtype=np.intp)
     columns = np.arange(m)
     for k in range(1, n + 1):
-        total = best[:k] + chain.costs_ending_at(k - 1) + chain.cut_cost[:k, np.newaxis] + penalty
+        total = best[:k] + chain.costs_ending_at(k - 1) + chain.cut_cost[:k] + penalty
         choice = np.argmin(total, axis=0)
         best[k] = total[choice, columns]
         last[k] = choice
@@ -482,7 +554,7 @@ def critical_penalties(chain: Chain) -> np.ndarray:
     if n < 2:
         return best
     prefix = chain.costs_starting_at(0)  # [0, e]
-    suffix = chain.costs_ending_at(n - 1) + chain.cut_cost[:, np.newaxis]  # [s, n-1], cut before s
+    suffix = chain.costs_ending_at(n - 1) + chain.cut_cost  # [s, n-1], cut before s
     whole = prefix[n - 1]
     for s in range(n):
         split = chain.costs_starting_at(s)  # [s, e] for e = s..n-1
@@ -661,18 +733,26 @@ def within_block_rho(
     sd = np.asarray(sd, dtype=float)
     sigma = np.asarray(sigma, dtype=float)
     extra = (1,) * (sigma.ndim - sd.ndim)
-    total = (sd[:-1] * sd[1:]).reshape(len(sd) - 1, sd.shape[1], *extra)
-    tau2 = np.asarray(tau2, dtype=float)
-    if tau2.ndim:
-        tau2 = tau2.reshape(tau2.shape[0], 1, *tau2.shape[1:])
-    offset = _member_mean(tau2 / total)
-    noise = _member_mean(sigma[:-1] * sigma[1:] / total)
+    offset, noise = within_block_terms(sd, sigma, tau2)
     shrunk = np.asarray(shrunk, dtype=float).reshape(-1, *extra)
     with np.errstate(divide="ignore", invalid="ignore"):
         rho = (shrunk - offset) / noise
     rho = np.clip(np.where(np.isfinite(rho), rho, 0.0), 0.0, max_rho)
     rho[~np.asarray(same_block, dtype=bool)] = 0.0
     return rho
+
+
+def within_block_terms(
+    sd: np.ndarray, sigma: np.ndarray, tau2: np.ndarray | float
+) -> tuple[np.ndarray, np.ndarray]:
+    """mean(tau2 / (s s')) and mean(sigma sigma' / (s s')) over the members,
+    for each pair (:func:`within_block_rho`)."""
+    extra = (1,) * (sigma.ndim - sd.ndim)
+    total = (sd[:-1] * sd[1:]).reshape(len(sd) - 1, sd.shape[1], *extra)
+    tau2 = np.asarray(tau2, dtype=float)
+    if tau2.ndim:
+        tau2 = tau2.reshape(tau2.shape[0], 1, *tau2.shape[1:])
+    return _member_mean(tau2 / total), _member_mean(sigma[:-1] * sigma[1:] / total)
 
 
 def _member_mean(values: np.ndarray) -> np.ndarray:
@@ -861,6 +941,9 @@ class OffsetModel:
         tau2: Variance of the offset of each target's block, in a PoN member.
         rho: Correlation of the noise within blocks between each target and
             the next one (0 between blocks).
+        sample_rho: The same for each sample (pairs in rows), from its own
+            correlations of z-scores (``sample_shrunk`` of
+            :func:`fit_offsets`).
         spread: Mean of 1 / k^2 over the PoN members (k: noise factor), which
             turns an offset variance into its share of the noise model's
             variance of a sample of factor 1 (:func:`within_block_sd`).
@@ -880,6 +963,7 @@ class OffsetModel:
 
     tau2: np.ndarray
     rho: np.ndarray
+    sample_rho: np.ndarray
     spread: float
     block_tau2: np.ndarray
     block_own: np.ndarray
@@ -900,6 +984,7 @@ def fit_offsets(
     blocks: np.ndarray,
     usable: np.ndarray,
     config: SegmentConfig,
+    sample_shrunk: np.ndarray | None = None,
 ) -> OffsetModel:
     """Offset variance of every block, and the correlation of the noise within
     blocks, estimated together from the PoN members.
@@ -916,6 +1001,10 @@ def fit_offsets(
         usable: Targets whose blocks may enter the estimate of the prior (the
             autosomal ones).
         config: Parameters of the segmentation.
+        sample_shrunk: Correlation of the z-scores of each pair for each
+            sample (:attr:`CorrelationModel.sample_rho`), turned into
+            ``sample_rho`` with the terms of ``shrunk``; ``shrunk`` for every
+            sample when None.
 
     In member j, the log2 ratio of a target is the offset of its block, of
     variance tau2_b, plus noise within the block of standard deviation k_j x
@@ -969,11 +1058,26 @@ def fit_offsets(
         sigma = k * within_block_sd(unit, spread * tau2_targets[:, np.newaxis], floor)
         return within_block_rho(shrunk, sd, sigma, tau2_targets[:-1], same, config.max_rho)
 
+    def sample_chain_rho(tau2_targets: np.ndarray, rho: np.ndarray) -> np.ndarray:
+        if sample_shrunk is None or n < 2:
+            return np.repeat(rho[:, np.newaxis], ratio.shape[1], axis=1)
+        sigma = k * within_block_sd(unit, spread * tau2_targets[:, np.newaxis], floor)
+        offset, noise = within_block_terms(sd, sigma, tau2_targets[:-1])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            values = (np.asarray(sample_shrunk, dtype=float) - offset[:, np.newaxis]) / noise[
+                :, np.newaxis
+            ]
+        values = np.clip(np.where(np.isfinite(values), values, 0.0), 0.0, config.max_rho)
+        values[~same] = 0.0
+        return values
+
     if n == 0 or len(members) == 0 or not fitted.any():
         zero = np.zeros(n)
+        rho = chain_rho(zero) if n else np.zeros(0)
         return OffsetModel(
             tau2=zero,
-            rho=chain_rho(zero) if n else np.zeros(0),
+            rho=rho,
+            sample_rho=sample_chain_rho(zero, rho),
             spread=spread,
             block_tau2=np.zeros(len(starts)),
             block_own=np.full(len(starts), np.nan),
@@ -1047,6 +1151,7 @@ def fit_offsets(
     own = np.where(keep.any(axis=1), np.exp(fine[np.argmax(loglik, axis=0)]), np.nan)
     tau2 = posterior[first_of]
     rho = chain_rho(tau2)
+    sample_rho = sample_chain_rho(tau2, rho)
 
     selection, pairs = 1.0, 0
     others = np.flatnonzero(~in_pon)
@@ -1071,6 +1176,7 @@ def fit_offsets(
     return OffsetModel(
         tau2=tau2,
         rho=rho,
+        sample_rho=sample_rho,
         spread=spread,
         block_tau2=posterior,
         block_own=own,
@@ -1148,6 +1254,9 @@ class SegmentResult:
             ``pairs`` include the ``rho`` used.
         rho: Correlation of the noise between each target and the next one
             within blocks (0 between blocks and chromosomes).
+        sample_rho: The same for each sample (pairs in rows, samples in
+            columns): a PoN member's is estimated without its own z-scores
+            (:func:`fit_correlation`).
         blocks: Block of each target.
         offsets: One row per block, with the columns of ``BLOCK_COLUMNS``:
             its first and last targets, ``targets``, ``fitted`` (it entered
@@ -1175,6 +1284,7 @@ class SegmentResult:
     samples: pd.DataFrame
     correlation: CorrelationModel
     rho: np.ndarray
+    sample_rho: np.ndarray
     blocks: np.ndarray
     offsets: pd.DataFrame
     tau2: np.ndarray
@@ -1227,8 +1337,19 @@ def segment_run(
 
     blocks = target_blocks(targets, config.block_gap)
     unit = sd / factors
-    offsets = fit_offsets(values, unit, factors, in_pon, correlation.rho, blocks, autosomal, config)
+    offsets = fit_offsets(
+        values,
+        unit,
+        factors,
+        in_pon,
+        correlation.rho,
+        blocks,
+        autosomal,
+        config,
+        sample_shrunk=correlation.sample_rho,
+    )
     rho = offsets.rho
+    sample_rho = offsets.sample_rho
     # The noise within blocks scales with the noise factor; the offsets do not,
     # and those of the samples outside the PoN may have their own factor.
     sigma = factors * within_block_sd(
@@ -1285,12 +1406,12 @@ def segment_run(
     for chain_rows in chains:
         x = values[chain_rows]
         s = sigma[chain_rows]
-        r = rho[chain_rows.start : chain_rows.stop - 1]
+        r = sample_rho[chain_rows.start : chain_rows.stop - 1]
         usable = np.flatnonzero(np.isfinite(x).all(axis=0) & np.isfinite(s).all(axis=0))
         if len(usable) == 0:
             continue
         t2 = tau2[chain_rows][:, usable]
-        chain = Chain(x[:, usable], s[:, usable], r, blocks[chain_rows], t2)
+        chain = Chain(x[:, usable], s[:, usable], r[:, usable], blocks[chain_rows], t2)
         partitions = optimal_partition(chain, penalty)
         for k, column in enumerate(usable):
             segments = partitions[k]
@@ -1333,6 +1454,7 @@ def segment_run(
         samples=sample_table,
         correlation=correlation,
         rho=rho,
+        sample_rho=sample_rho,
         blocks=blocks,
         offsets=block_table,
         tau2=offsets.tau2,
@@ -1384,7 +1506,7 @@ def _segment_record(chain: Chain, column: int, first: int, last: int) -> tuple[d
     )
     record = {
         "targets": last - first + 1,
-        "n_eff": effective_targets(chain.rho[first:last]),
+        "n_eff": effective_targets(chain.rho[first:last, column]),
         "log2_ratio": float(level[column]),
         "se": se,
         "t": float(level[column]) / se,

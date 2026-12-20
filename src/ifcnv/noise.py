@@ -14,8 +14,10 @@ array weights (Ritchie et al. 2006):
   differences between neighbouring targets, which a CNV leaves unchanged
   except at its two ends.
 
-``z = log2 ratio / (sd_t k_j)``. The rationale is in ``docs/design.md``,
-section 8.
+``z = log2 ratio / (sd_t k_j)``. A PoN member's own ratios are left out of the
+variance it is tested against (leave-one-out, as its reference already is):
+otherwise a CNV of the member inflates that variance and masks itself. The
+rationale is in ``docs/design.md``, section 8.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -74,10 +77,16 @@ class NoiseModel:
             deviation at this depth), ``p_variance`` and ``q_variance`` (test
             of a variance above the prior), ``own_variance`` (the target keeps
             ``sd_raw``), ``hypervariable`` (q below the threshold) and ``sd``
-            (the standard deviation used, for a sample of factor 1).
+            (the standard deviation used, for a sample of factor 1 outside
+            the PoN).
         factors: Noise factor of each sample; its median over the PoN is 1.
         sd: Standard deviation of each log2 ratio, targets in rows and samples
-            in columns.
+            in columns. For a PoN member, the variance of the target is that
+            of the other members (:func:`leave_one_out_variance`), moderated
+            and tested in the same way.
+        df: Degrees of freedom of each standard deviation of ``sd``: those of
+            the variance, plus the prior's when it is moderated (infinite with
+            an exact prior); NaN where ``sd`` is undefined.
         z: log2 ratio divided by ``sd``.
         prior_df: Degrees of freedom of the prior: infinite when the variances
             vary around the depth trend no more than sampling explains, 0 when
@@ -89,6 +98,7 @@ class NoiseModel:
     targets: pd.DataFrame
     factors: pd.Series
     sd: pd.DataFrame
+    df: pd.DataFrame
     z: pd.DataFrame
     prior_df: float
     autocorrelation: float
@@ -111,9 +121,7 @@ def trimmed_variance(
     n_rows, n_columns = values.shape
     if n_columns == 0:
         return np.full(n_rows, np.nan), np.zeros(n_rows), np.zeros(n_rows, dtype=int)
-    distance = np.abs(values - np.median(values, axis=1, keepdims=True))
-    scale = MAD_SCALE * np.median(distance, axis=1, keepdims=True)
-    keep = (distance <= trim * scale) | (scale == 0)
+    keep = trim_mask(values, trim)
     n = keep.sum(axis=1)
     mean = np.where(keep, values, 0.0).sum(axis=1) / np.maximum(n, 1)
     squares = np.where(keep, (values - mean[:, np.newaxis]) ** 2, 0.0).sum(axis=1)
@@ -121,6 +129,44 @@ def trimmed_variance(
     enough = n >= 2
     variance[enough] = squares[enough] / (n[enough] - 1)
     return variance, np.maximum(n - 1, 0).astype(float), n_columns - n
+
+
+def trim_mask(values: np.ndarray, trim: float) -> np.ndarray:
+    """Values within ``trim`` robust standard deviations (1.4826 x MAD) of
+    their row median; all of them when the MAD is zero."""
+    distance = np.abs(values - np.median(values, axis=1, keepdims=True))
+    scale = MAD_SCALE * np.median(distance, axis=1, keepdims=True)
+    return (distance <= trim * scale) | (scale == 0)
+
+
+def leave_one_out_variance(values: np.ndarray, trim: float = 5.0) -> tuple[np.ndarray, np.ndarray]:
+    """Variance of each row without each of its values, trimmed as in
+    :func:`trimmed_variance`.
+
+    The trimming is decided once on the whole row (its median and MAD hardly
+    move when one value is left out). Leaving out a kept value x of a row of
+    n kept values of mean m takes n / (n - 1) (x - m)^2 from their sum of
+    squares and one degree of freedom; leaving out a trimmed value changes
+    nothing.
+
+    Returns:
+        For each value: the variance of the others (NaN with fewer than 2 of
+        them kept) and its degrees of freedom, in arrays of the shape of
+        ``values``.
+    """
+    values = np.asarray(values, dtype=float)
+    if values.size == 0:
+        return np.full(values.shape, np.nan), np.zeros(values.shape)
+    keep = trim_mask(values, trim)
+    n = keep.sum(axis=1, keepdims=True).astype(float)
+    mean = np.where(keep, values, 0.0).sum(axis=1, keepdims=True) / np.maximum(n, 1)
+    squares = (values - mean) ** 2
+    total = np.where(keep, squares, 0.0).sum(axis=1, keepdims=True)
+    left = total - np.where(keep, n / np.maximum(n - 1, 1) * squares, 0.0)
+    df = np.maximum(np.where(keep, n - 2, n - 1), 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        variance = np.where(df >= 1, np.maximum(left, 0.0) / df, np.nan)
+    return variance, df
 
 
 def variance_ratio_distribution(d: float, d0: float) -> stats.rv_continuous:
@@ -274,6 +320,55 @@ def _per_ratio(per_row: np.ndarray, blocks: list[Comparison], shape: tuple[int, 
     return result
 
 
+def moderate(
+    variance: np.ndarray,
+    df: np.ndarray,
+    prior_variance: np.ndarray,
+    prior_df: float,
+    own_p: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Variance used for each value of ``variance`` (with ``df`` degrees of
+    freedom and the prior ``prior_variance``): the posterior mean under the
+    prior (Smyth 2004), or its own variance when it exceeds the prior with an
+    upper-tail p-value below ``own_p``. With ``prior_df`` 0 (no prior), each
+    keeps its own variance, ``prior_variance`` where it is undefined.
+
+    Returns:
+        The variance used, whether it is the value's own, the p-value of the
+        test (NaN without a prior) and the degrees of freedom of the variance
+        used (the prior's added when it is moderated).
+    """
+    defined = df >= 1
+    if prior_df == 0:
+        p = np.full(len(variance), np.nan)
+        own = defined
+        final = np.where(defined, variance, prior_variance)
+        total = df.astype(float)
+    else:
+        p = variance_p_values(variance, prior_variance, df, prior_df)
+        own = p < own_p
+        if math.isinf(prior_df):
+            moderated = prior_variance
+        else:
+            weighted = df * np.where(defined, variance, 0.0)
+            moderated = (prior_df * prior_variance + weighted) / (prior_df + df)
+        final = np.where(own, variance, moderated)
+        total = np.where(own, df, prior_df + df)
+    return final, own, p, total
+
+
+class _TargetNoise(NamedTuple):
+    """Noise of the targets: the target table, the prior degrees of freedom,
+    the degrees of freedom of each row's ``sd`` and, with leave-one-out, the
+    standard deviation (factor 1) and degrees of freedom of each PoN member's
+    ratios, block by block."""
+
+    table: pd.DataFrame
+    prior_df: float
+    total_df: np.ndarray
+    members: list[tuple[Comparison, np.ndarray, np.ndarray, np.ndarray]]
+
+
 def _target_noise(
     values: np.ndarray,
     depth: np.ndarray,
@@ -281,8 +376,9 @@ def _target_noise(
     factors: np.ndarray,
     autosomal: np.ndarray,
     config: NoiseConfig,
-) -> tuple[pd.DataFrame, float]:
-    """Target table of the noise model for given sample factors, and the prior df."""
+    leave_one_out: bool = False,
+) -> _TargetNoise:
+    """Noise of the targets for given sample factors."""
     parts = []
     for block in blocks:
         members = block.columns[block.reference]
@@ -313,24 +409,14 @@ def _target_noise(
         window=config.trend_window,
         min_window=config.trend_min_window,
     )
-    defined = df >= 1
     if prior is None:
         # Too few targets to fit a prior: every target keeps its own variance.
+        defined = df >= 1
         prior_variance = np.full(len(table), np.median(variance[defined & fit]))
         prior_df = 0.0
-        p = np.full(len(table), np.nan)
-        own = defined
-        final = np.where(defined, variance, prior_variance)
     else:
         prior_variance, prior_df = prior.variance, prior.df
-        p = variance_p_values(variance, prior_variance, df, prior_df)
-        own = p < config.own_variance_p
-        if math.isinf(prior_df):
-            moderated = prior_variance
-        else:
-            weighted = df * np.where(defined, variance, 0.0)
-            moderated = (prior_df * prior_variance + weighted) / (prior_df + df)
-        final = np.where(own, variance, moderated)
+    final, own, p, total = moderate(variance, df, prior_variance, prior_df, config.own_variance_p)
     q = benjamini_hochberg(p)
     table = table.assign(
         sd_raw=np.sqrt(variance),
@@ -341,7 +427,29 @@ def _target_noise(
         hypervariable=q < config.hypervariable_q,
         sd=np.sqrt(np.maximum(final, MIN_VARIANCE)),
     )
-    return table[list(TARGET_COLUMNS)], prior_df
+
+    member_noise = []
+    if leave_one_out:
+        start = 0
+        for block in blocks:
+            stop = start + len(block.rows)
+            members = block.columns[block.reference]
+            cells = np.ix_(block.rows, members)
+            loo, loo_df = leave_one_out_variance(values[cells] / factors[members], config.trim)
+            row_prior = np.broadcast_to(prior_variance[start:stop, np.newaxis], loo.shape)
+            used, _, _, used_df = moderate(
+                loo.ravel(), loo_df.ravel(), row_prior.ravel(), prior_df, config.own_variance_p
+            )
+            member_noise.append(
+                (
+                    block,
+                    members,
+                    np.sqrt(np.maximum(used, MIN_VARIANCE)).reshape(loo.shape),
+                    used_df.reshape(loo.shape),
+                )
+            )
+            start = stop
+    return _TargetNoise(table[list(TARGET_COLUMNS)], prior_df, total, member_noise)
 
 
 def fit_noise(
@@ -373,11 +481,21 @@ def fit_noise(
 
     factors = np.ones(values.shape[1])
     for _ in range(config.iterations):
-        table, _ = _target_noise(values, depth_values, blocks, factors, autosomal, config)
+        table = _target_noise(values, depth_values, blocks, factors, autosomal, config).table
         unit_sd = _per_ratio(table["sd"].to_numpy(), blocks, values.shape)
         factors = noise_factors(values[autosomal] / unit_sd[autosomal], chrom, in_pon)
-    table, prior_df = _target_noise(values, depth_values, blocks, factors, autosomal, config)
-    sd = _per_ratio(table["sd"].to_numpy(), blocks, values.shape) * factors
+    fitted = _target_noise(
+        values, depth_values, blocks, factors, autosomal, config, leave_one_out=True
+    )
+    table, prior_df = fitted.table, fitted.prior_df
+    unit = _per_ratio(table["sd"].to_numpy(), blocks, values.shape)
+    df = _per_ratio(fitted.total_df, blocks, values.shape)
+    # A member is tested against the variance of the other members.
+    for block, members, member_sd, member_df in fitted.members:
+        cells = np.ix_(block.rows, members)
+        unit[cells] = member_sd
+        df[cells] = member_df
+    sd = unit * factors
     z = values / sd
 
     member_z = z[autosomal][:, in_pon]
@@ -409,6 +527,7 @@ def fit_noise(
         targets=table,
         factors=pd.Series(factors, index=ratio.columns, name="noise_factor"),
         sd=pd.DataFrame(sd, index=ratio.index, columns=ratio.columns),
+        df=pd.DataFrame(df, index=ratio.index, columns=ratio.columns),
         z=pd.DataFrame(z, index=ratio.index, columns=ratio.columns),
         prior_df=prior_df,
         autocorrelation=autocorrelation,

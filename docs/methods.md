@@ -529,6 +529,23 @@ by its sample factor. Values more than 5 robust standard deviations
 (1.4826 × MAD) from the target's median are left out, as undetected CNVs or
 failed amplicons.
 
+**A member is tested against the other members.** A change that a PoN
+member carries would otherwise enter the variance it is tested against. One
+value deviates from the mean of *n* values by at most (*n* − 1)/√*n* of
+their standard deviation (Samuelson 1968): 4.0 for 18 members, below the
+Bonferroni thresholds of section 9 (5.2 for 240 targets and 6.3 for 2,000,
+with 17 degrees of freedom). Such changes are masked (Davies and Gather
+1993). Each member is tested against the trimmed variance of the others, as
+an externally studentized residual (Cook and Weisberg 1982):
+
+$$s^2_{t,(j)} = \frac{\sum_i (x_i - m)^2 - \frac{n}{n-1}(x_j - m)^2}{n - 2}$$
+
+for a value *x*<sub>*j*</sub> kept among *n* values of mean *m*, on *n* − 2
+degrees of freedom; a trimmed value leaves the variance as it is. The
+trimming is decided once on the whole row. Moderation (7.3) and the rule of
+7.4 apply to each member's variance, with the same prior. The samples
+outside the PoN are tested against the variance of all the members.
+
 ### 7.3 Moderation by empirical Bayes
 
 Following Smyth (2004), *s*²<sub>*t*</sub> given σ²<sub>*t*</sub> is
@@ -576,8 +593,9 @@ are estimated in turn, three times, starting from *k*<sub>*j*</sub> = 1.
 ### 7.6 Degrees of freedom
 
 A target's standard deviation has df<sub>*t*</sub> = *d* (members − 1) when
-it keeps its own variance, and *d* + *d*<sub>0</sub> when moderated. These
-degrees of freedom enter every test of section 9.
+it keeps its own variance, and *d* + *d*<sub>0</sub> when moderated; for a
+member, *d* = members − 2 (7.2). These degrees of freedom, one value per
+target and sample, enter every test of section 9.
 
 ### 7.7 X and Y
 
@@ -624,6 +642,13 @@ $$w = \frac{\delta^2}{\delta^2 + 1/(m-3)}$$
   δ² being the spread of the true values between the pairs of the class.
 - With fewer than 5 members, a pair gets its class value. Values are kept in
   [0, 0.98], and are 0 between chromosomes.
+- **A member is segmented with the correlations of the other members.** A
+  change of a member that spans a pair raises the correlation of the pair,
+  which then explains the change away as correlated noise. For each member,
+  *r* is computed over the *m* − 1 others and shrunk towards the same class
+  value, with *m* − 4 in place of *m* − 3. The samples outside the PoN use
+  the values of all the members, and so does the calibration of the penalty
+  (8.7).
 
 These correlations are those of *z*-scores, which contain the offsets. The
 *ρ* of the chain follows from them once τ is known (section 8.3).
@@ -988,9 +1013,11 @@ request. It shows:
 
 The report computes nothing: every value comes from the stages above. Names
 are inserted as text, never as HTML, and the JSON is escaped so that no name
-can close its script element (WHATWG HTML standard; OWASP). Size: 0.19 MB
-for the example run, 11.7 MB for 48 samples × 20,000 targets. `--no-report`
-skips it.
+can close its script element (WHATWG HTML standard; OWASP). Size: 0.55 MB
+for the example run, limits of detection included; 11.7 MB for 48 samples ×
+20,000 targets, whose 960,000 rows of limits of detection are left to
+`lod.tsv` (past 100,000 rows, the page gives the number of exons of each
+sample in each status). `--no-report` skips it.
 
 ## 11. Detection limits of ifCNV 2
 
@@ -1034,17 +1061,57 @@ With known variances (approximate):
 - **Estimated variances:** with df degrees of freedom, the power is that
   of the noncentral *t* (section 3.4).
 
-### 11.3 Resolution map [not implemented]
+### 11.3 Per-exon limits of detection (`lod.tsv`, D§12)
 
-For each gene *b*, and for a sample of noise factor 1 or each sample:
+For each sample and each exon (consecutive targets with the same gene and
+exon, within one block), `ifcnv call` computes from the fitted model of the
+run, germline profile:
 
-- *L*<sub>min</sub>(*b*), the smallest number of consecutive targets such
-  that every run of that length in the gene meets the conditions of 11.2,
-  for a loss and for a gain, at power 0.9;
-- the genes in which no length does (the floor);
-- for each target, whether a single-target change is detectable.
+- **Power** of a one-copy deletion and of a one-copy duplication of the exon
+  alone (*P* − 1 and *P* + 1 copies), the larger of the probabilities of the
+  two routes of a call (a lower bound of their union):
+  - *single target*: the estimate of the shift of target *i* of exon *E*
+    has mean *d g*<sub>*i*</sub>, with
+    *g*<sub>*i*</sub> = **e**<sub>*i*</sub>′*M***1**<sub>*E*</sub>/**e**<sub>*i*</sub>′*M***e**<sub>*i*</sub>
+    (the other targets of the exon absorb part of the shift), and standard
+    error SE<sub>1</sub>; it must exceed *q*<sub>1</sub> times its estimated
+    standard error and the neutral band, the probability being averaged
+    over 32 nodes of the χ² distribution of the variance (df<sub>*t*</sub>);
+  - *breakpoints, then the level*: cutting the segment that holds the exon
+    around it gains, in −2 log likelihood, a noncentral χ² with *k* degrees
+    of freedom (*k* = 0, 1 or 2 breakpoints) and noncentrality *d*²λ, λ
+    being the cost of the segment on the profile of a unit shift of the
+    exon; it must exceed *kβ* plus the cut costs (8.4). The level of the
+    exon is then tested against the baseline (9.3), with Bonferroni over the
+    segments of the sample plus *k*.
+- **Limit of detection**: the copy number called with probability 0.95
+  (`--lod-level`), by bisection on the log2 shift; "not reached" when even 6
+  copies, or the loss of every copy, is not (Armbruster and Pry 2008).
+- **Likelihood ratio** (log10) of the observed level of the exon against
+  the baseline of the sample, normal copy number against the change
+  (Student's *t* densities). The exon is read against the baseline, not
+  against its neighbours: within a whole-gene change that was not called,
+  an exon would look normal against its neighbours.
+- **Status**, the first that applies: *call* (a call overlaps the exon),
+  *suggestive* (the level favours the change at least 10 to 1), *low power*
+  (power below 0.95), *ambiguous* (the normal copy number is not favoured
+  10 to 1), *negative*. By chance, an exon is suggestive of a change with
+  probability at most 1.6 % (normal approximation): the log10 ratio,
+  (δ²/2 − *z*δ)/ln 10 for a level *z* and a change δ in standard errors, is
+  below −1 only when *z* > δ/2 + ln 10/δ ≥ √(2 ln 10) = 2.15. In the example
+  run, 0.6 % of the exons outside calls are suggestive of a deletion, 0.8 %
+  of a duplication.
 
-All the inputs are in the outputs of `ifcnv call`:
+`samples.tsv` counts, per sample, the exons evaluated, negative for each
+change, and suggestive. In simulations (section 12), the mean predicted
+power is within 0.03 of the fraction detected, and 98.2 % of the exons
+predicted at 0.95 or more are detected; near the threshold of the
+single-target route, the predicted power is too steep (D§12).
+
+A map per gene (the smallest number of consecutive targets detectable
+everywhere in the gene, *L*<sub>min</sub>(*b*), and the genes under the
+floor of 11.2) is not written. Its inputs are all in the outputs of `ifcnv
+call`:
 
 | Input | File |
 |---|---|
@@ -1054,9 +1121,10 @@ All the inputs are in the outputs of `ifcnv call`:
 | *k*<sub>*j*</sub> | `pon.tsv` |
 | *β* | `provenance_call.json` |
 
-This is the deliverable that the germline framework note proposes: a
-guaranteed resolution of *L* consecutive targets (exons, in the note), gene
-by gene, with the list of targets whose single change is not detectable.
+The germline framework note proposes that map: a guaranteed resolution of
+*L* consecutive targets (exons, in the note), gene by gene, with the list of
+targets whose single change is not detectable. `lod.tsv` gives the
+resolution of one exon in every sample.
 
 ### 11.4 Minimum purity (somatic)
 
@@ -1117,33 +1185,38 @@ level test before the noise of the targets is even added.
 
 ## 12. Simulation studies
 
-All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10.
+All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10 and D§12.
 
 | Script | Design | Main results |
 |---|---|---|
 | `pon_simulation.py` | Poisson counts, 300 targets on 10 chromosomes, depths 0.5-2; *n* = 12, 24, 48; 8 abnormal samples per run (amplifications, deletions of 1-5 targets, gains, extra noise, shallow, homozygous deletions) and a null twin; 20 replicates | From *n* = 24, every abnormal sample leaves the PoN; normal samples left out: 0-2 % (abnormal runs), 25-39 % (null runs); the cost of a smaller PoN is √(1 + π/(2*m*)) |
 | `noise_simulation.py` | 600 targets with target-specific extra-Poisson noise; 5 % hypervariable (3× noise), 3 % dropouts; 10 replicates | SD of *z*: 0.95-0.99 (ordinary targets), 1.00-1.11 for hypervariable targets with the own-variance rule (1.10-1.31 if all are moderated) |
 | `segment_simulation.py` | 599 amplicons, 15 genes of 8-20 exons, 1-4 overlapping amplicons per exon; chain *ρ* 0.85 within exons (0 for 10 % of pairs), 0.3 between exons; offsets τ ∈ {0, 0.07, 0.15}, equal or spread between genes; CNVs of 1, 2, 5, 20 targets; 10 runs per scenario | False breakpoints (calibrated at 0.05): 5.5 % (τ = 0) to 12.9 % (τ = 0.15, spread), against 68-82 % with independent targets; *t* of whole genes calibrated (SD 0.79-1.08) |
-| `call_simulation.py` | The whole of `ifcnv call --profile germline` on the panels above; CNVs of 1, 2, 3, 5, 10 targets or whole genes, loss or gain; 20 runs per scenario; *n* = 12, 24, 48 | Calls in samples without CNV, α = 0.05: PoN members 0.022-0.043; outside the PoN 0.195-0.215; all 0.045-0.084. Sensitivity in Table 4 |
+| `call_simulation.py` | The whole of `ifcnv call --profile germline` on the panels above; CNVs of 1, 2, 3, 5, 10 targets or whole genes, loss or gain; 20 runs per scenario; *n* = 12, 24, 48 | Calls in samples without CNV, α = 0.05: PoN members 0.080-0.099; outside the PoN 0.102-0.164; all 0.091-0.101, half from single targets. Sensitivity in Table 4 |
 | `offset_variance_simulation.py` | Level tests with *v* estimated on 10-40 members | One-pass trimming: 0.90-1.02 × nominal rate |
 | `single_target_forest.py` | *z*-test against Isolation Forests, same error rate | Section 9.6 |
+| `single_target_tail.py` | Runs of 24 samples without CNV on the panels above, τ ∈ {0, 0.07, 0.15}; 10 runs per τ | Prior degrees of freedom *d*<sub>0</sub>: 7-16 at τ = 0, 22-94 at τ = 0.15; single-target *p* < 10<sup>−4</sup>: 1.3-2.3 × expected at τ ≤ 0.07, 3.4-5.6 × at τ = 0.15; 0.7-1.8 × with the target's own degrees of freedom |
+| `lod_simulation.py` | Runs of 24 samples: 6 chromosomes × 4 genes × 10 exons of 1 or 3 targets; Gaussian noise (SD 0.15 or 0.25, correlation 0.6 between neighbours, τ = 0.04); per run, 4 one-copy CNVs of one exon (all losses or all gains) against the same run without CNV; 40 runs per exon size, noise and change (1,280 exons) | Mean predicted power within 0.03 of the fraction detected; predicted ≥ 0.95: 98.2 % detected (341 exons); too steep near the single-target threshold (0.92 predicted, 0.80 detected between 0.9 and 0.95); PoN members whose CNV made a target keep its own variance: 57 % detected, 56 % predicted (286 exons); no exon with a missed CNV `negative` (569: 382 `suggestive`, 185 `low_power`, 2 `ambiguous`) |
 
-**Table 4.** CNVs found at α = 0.05 (a call of the right type with a
-reciprocal overlap of at least 50 %), all offset scenarios (D§10).
+**Table 4.** CNVs found (a call of the right type with a reciprocal
+overlap of at least 50 %), all offset scenarios and run sizes (*n* = 12, 24,
+48; D§10).
 
-| CNV | Loss, runs of 12-24 | Loss, runs of 48 | Gain, runs of 12-24 | Gain, runs of 48 |
+| CNV | Loss, α = 0.05 | Loss, α = 0.01 | Gain, α = 0.05 | Gain, α = 0.01 |
 |---|---|---|---|---|
-| 1 target | 0.49 | 0.84 | 0.22 | 0.32 |
-| 2 targets | 0.68 | 0.84 | 0.10 | 0.28 |
-| 3 targets | 0.81 | 0.91 | 0.29 | 0.38 |
-| 5 targets | 0.91 | 0.96 | 0.38 | 0.56 |
-| 10 targets | 0.98 | 0.98 | 0.67 | 0.83 |
-| Whole gene | 0.96 | 0.97 | 0.68 | 0.74 |
+| 1 target | 0.93 | 0.88 | 0.48 | 0.36 |
+| 2 targets | 0.95 | 0.91 | 0.36 | 0.23 |
+| 3 targets | 0.93 | 0.90 | 0.49 | 0.33 |
+| 5 targets | 0.97 | 0.95 | 0.63 | 0.49 |
+| 10 targets | 0.98 | 0.97 | 0.77 | 0.64 |
+| Whole gene | 0.95 | 0.90 | 0.72 | 0.64 |
 
-The full pipeline takes about 2 s for a simulated run of 48 samples and 599
-targets. It takes 283 s for 48 samples × 20,000 targets, most of it in the
+The full pipeline takes about 2.3 s for a simulated run of 48 samples and
+599 targets, without the limits of detection. It takes about 380 s for 48
+samples × 20,000 targets: about 250 s up to the calls, most of it in the
 segmentation, whose cost grows with the square of the targets per
-chromosome.
+chromosome, and about 120 s for the limits of detection of the 960,000
+exons.
 
 ## 13. Validation
 
@@ -1212,7 +1285,7 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
 - **Language and dependencies.** Python ≥ 3.11; NumPy ≥ 1.26, pandas
   ≥ 2.2.1, SciPy ≥ 1.10, scikit-learn ≥ 1.4, pysam ≥ 0.22 (D§4).
 - **Licence.** GPL-3.0-or-later.
-- **Tests.** 171 tests (pytest; warnings fail the tests).
+- **Tests.** 188 tests (pytest; warnings fail the tests).
 - **Continuous integration** on Python 3.11 to 3.14 (Linux), macOS, and
   with the oldest declared versions of the dependencies.
 - **Determinism.** One seed (`--seed`) sets the Isolation Forest and the
@@ -1279,9 +1352,19 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
   part of the reference and cannot be seen. A run needs at least 3 samples
   that pass quality control. Small runs give fewer degrees of freedom and
   higher thresholds (Table 1, Table 4).
-- **Samples outside the PoN.** They get false calls 4 to 9 times as often
-  as α (D§10). The Isolation Forest leaves out the samples where chance made
-  offsets or targets large, and the model is fitted on the others.
+- **False calls about twice α.** In simulations, a sample without CNV gets
+  a call at 0.091-0.101 for α = 0.05 and 0.031-0.034 for α = 0.01 (D§10).
+  - Half come from single targets: the prior of the variances is fitted on
+    the members' total variances, which the shared gene offsets make alike
+    (*d*<sub>0</sub> up to 94 at τ = 0.15), and the noise within genes gets
+    too many degrees of freedom.
+  - The penalty of the segmentation takes the estimates of the model as
+    exact; the members' breakpoints exceed α/3 by 5 to 10 times, and the
+    tests of the levels keep most of them from being calls.
+  - Outside the PoN, the Isolation Forest leaves out the samples where
+    chance made offsets large, and the offset variances are fitted on the
+    others: in runs of 48, these samples get calls twice as often as the
+    members.
 - **Correlated noise per sample.** *k*<sub>*j*</sub> comes from differences
   between neighbours (the MAPD) and is blind to slow, correlated variation
   (section 3.2). τ<sub>*b*</sub> is fitted on the PoN and shared by every
@@ -1308,6 +1391,13 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
 - **GC.** The GC content of the target is a proxy for that of the fragment.
 - **Mappability.** No mappability filter beyond MAPQ; targets in duplicated
   regions lose reads and are caught by the count filter.
+- **Limits of detection.** They take the estimates of the model as exact.
+  Near the threshold of the single-target route, the predicted power is too
+  steep (D§12): *k*<sub>*j*</sub> comes from the MAD of neighbour
+  differences, whose Gaussian efficiency is 37 % (Rousseeuw and Croux 1993),
+  a relative standard error of about 0.075 for 240 differences; on real
+  panels, the inflated *d*<sub>0</sub> adds to it. They also share the
+  blind spots of the model (correlated noise per sample).
 - **Report.** Tested in Chromium only.
 
 ## 17. Open points before submission
@@ -1316,8 +1406,9 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
 2. Design the gain spike-ins (section 13.2). Adding counts drawn from the
    same target in other samples changes the noise of the altered targets;
    the choice is open.
-3. Decide whether ifCNV 2 should write the resolution map of section 11.3
-   (`resolution.tsv`), or whether it stays an analysis of the paper.
+3. Decide whether ifCNV 2 should also write a map per gene (section 11.3),
+   or whether it stays an analysis of the paper; validate the per-exon
+   limits of detection on the spike-ins.
 4. Proposals from the framework notes, none implemented:
    - a virtual panel (genes to test, fewer tests, lower thresholds);
    - a per-sample measure of correlated noise (a variogram on neutral
@@ -1326,7 +1417,9 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
    - an interval of purity per sample, carried into the copy-number
      intervals.
 5. Estimate the noise within genes from contrasts in which the offset
-   cancels, instead of by subtraction (D§9).
+   cancels, instead of by subtraction (D§9), and fit the prior of its
+   variances on them, which would give the single-target tests the right
+   degrees of freedom (D§10).
 6. Check the DOI of Jackson *et al.* (2005): the one recorded here could not
    be verified from this environment.
 7. Remove from the Methods what goes to Supplementary material (most of
@@ -1340,6 +1433,9 @@ Verified in PubMed unless marked otherwise.
   1994;309:102. [doi:10.1136/bmj.309.6947.102](https://doi.org/10.1136/bmj.309.6947.102)
 - Anders S, Huber W. Differential expression analysis for sequence count
   data. *Genome Biol* 2010;11:R106. [doi:10.1186/gb-2010-11-10-r106](https://doi.org/10.1186/gb-2010-11-10-r106)
+- Armbruster DA, Pry T. Limit of blank, limit of detection and limit of
+  quantitation. *Clin Biochem Rev* 2008;29 Suppl 1:S49-S52.
+  [PubMed 18852857](https://pubmed.ncbi.nlm.nih.gov/18852857/)
 - Babadi M, Fu JM, Lee SK *et al.* GATK-gCNV enables the discovery of rare
   copy number variants from exome sequencing data. *Nat Genet*
   2023;55:1589-1597. [doi:10.1038/s41588-023-01449-0](https://doi.org/10.1038/s41588-023-01449-0)
@@ -1368,6 +1464,9 @@ Verified in PubMed unless marked otherwise.
   (not in PubMed)
 - CNVkit documentation, `call`.
   <https://github.com/etal/cnvkit/blob/master/doc/pipeline.rst>
+- Cook RD, Weisberg S. *Residuals and Influence in Regression.* New York:
+  Chapman and Hall; 1982. Not in PubMed:
+  <https://conservancy.umn.edu/items/128d305b-746c-4f3d-be1b-d0e37e7ff6e9>
 - Coulet F, Pires F, Rouleau E *et al.* A one-step prescreening for point
   mutations and large rearrangement in BRCA1 and BRCA2 genes using
   quantitative polymerase chain reaction and high-resolution melting curve
@@ -1376,6 +1475,9 @@ Verified in PubMed unless marked otherwise.
 - Danecek P, Auton A, Abecasis G *et al.* The variant call format and
   VCFtools. *Bioinformatics* 2011;27:2156-2158.
   [doi:10.1093/bioinformatics/btr330](https://doi.org/10.1093/bioinformatics/btr330)
+- Davies L, Gather U. The identification of multiple outliers. *J Am Stat
+  Assoc* 1993;88:782-792. Not in PubMed:
+  <https://research.tue.nl/en/publications/the-identification-of-multiple-outliers/>
 - DerSimonian R, Laird N. Meta-analysis in clinical trials. *Control Clin
   Trials* 1986;7:177-188. [doi:10.1016/0197-2456(86)90046-2](https://doi.org/10.1016/0197-2456(86)90046-2)
 - Diskin SJ, Li M, Hou C *et al.* Adjustment of genomic waves in signal
@@ -1466,6 +1568,8 @@ Verified in PubMed unless marked otherwise.
   (not in PubMed)
 - SAM/BAM format specification (SAMv1), section 1.4.
   <https://samtools.github.io/hts-specs/SAMv1.pdf>
+- Samuelson PA. How deviant can you be? *J Am Stat Assoc* 1968;63:1522-1525.
+  Not in PubMed. [doi:10.2307/2285901](https://doi.org/10.2307/2285901)
 - Satterthwaite FE. An approximate distribution of estimates of variance
   components. *Biometrics Bulletin* 1946;2:110-114.
   [doi:10.2307/3002019](https://doi.org/10.2307/3002019)
