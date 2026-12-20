@@ -54,7 +54,9 @@ then works on the count matrix of one run:
 
 The results are written as tables, one VCF file per sample and an HTML
 report (see [Outputs](#outputs)). The choices, and the references behind
-them, are in [docs/design.md](docs/design.md).
+them, are in [docs/design.md](docs/design.md). A draft of the methods for the
+paper, with every formula, default and detection limit, is in
+[docs/methods.md](docs/methods.md).
 
 ## Installation
 
