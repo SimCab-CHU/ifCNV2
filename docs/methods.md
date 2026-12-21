@@ -1240,7 +1240,7 @@ level test before the noise of the targets is even added.
 
 ## 12. Simulation studies
 
-All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10, D§12 and D§13. The tumour panel has its own report, `docs/tumour_panel_report.md`, with the outputs of its scripts in `benchmarks/results/tumour_panel/`.
+All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10 and D§12 to D§14. The tumour and germline panels have their own reports, `docs/tumour_panel_report.md` and `docs/germline_panel_report.md`, with the outputs of their scripts in `benchmarks/results/`.
 
 | Script | Design | Main results |
 |---|---|---|
@@ -1252,7 +1252,9 @@ All benchmarks are in `benchmarks/` and seeded. Results are in D§7 to D§10, D�
 | `single_target_forest.py` | *z*-test against Isolation Forests, same error rate | Section 9.6 |
 | `single_target_tail.py` | Runs of 24 samples without CNV on the panels above, τ ∈ {0, 0.07, 0.15}; 10 runs per τ | Prior degrees of freedom *d*<sub>0</sub>: 7-16 at τ = 0, 22-94 at τ = 0.15; single-target *p* < 10<sup>−4</sup>: 1.3-2.3 × expected at τ ≤ 0.07, 3.4-5.6 × at τ = 0.15; 0.7-1.8 × with the target's own degrees of freedom |
 | `lod_simulation.py` | Runs of 24 samples: 6 chromosomes × 4 genes × 10 exons of 1 or 3 targets; Gaussian noise (SD 0.15 or 0.25, correlation 0.6 between neighbours, τ = 0.04); per run, 4 one-copy CNVs of one exon (all losses or all gains) against the same run without CNV; 40 runs per exon size, noise and change (1,280 exons) | Mean predicted power within 0.05 of the fraction detected; predicted ≥ 0.95: 98.6 % detected (341 exons); too steep near the single-target threshold (0.92 predicted, 0.80 detected between 0.9 and 0.95); PoN members whose CNV made a target keep its own variance: 62 % detected, 59 % predicted; no exon with a missed CNV `negative` (527: 341 `suggestive`, 184 `low_power`, 2 `ambiguous`) |
-| `tumour_panel_simulation.py` | `ifcnv call --profile somatic` on runs of 24 tumour samples: 30 cancer genes, one target per coding exon (438 targets, hg38); Poisson-lognormal counts with the noise of the example run (σ 0.237, ρ 0.64, τ 0.072; 3 samples per run with a noise factor of 2-3; a GC curve per sample); 13 events, each in one sample (homozygous deletions of CDKN2A and of MTAP-CDKN2A-CDKN2B; amplifications of EGFR at 10 copies, with or without EGFRvIII, of MET at 6 and of ERBB2 in half of the tumour cells; deletions of 2 exons of BRCA2 and gains of 1 exon of LDLR, germline or somatic; gain of chromosome 7; losses of 3p and PTEN); purities 0.20-0.70, given as none, as a pathologist's estimate or exact; ifCNV 0.2 on the same counts; 100 runs at this noise and 100 at half of it | Table 5. False `PASS` calls: 0.047 per sample (ifCNV 0.2: 0.019); with a purity, 84-99 % of them are classed `deep_deletion` or `amplification`. Germline changes get somatic classes: with the exact purity, all the BRCA2 deletions found are `deep_deletion` and all the LDLR gains `amplification` |
+| `tumour_panel_simulation.py` | `ifcnv call --profile somatic` on runs of 24 tumour samples: 30 cancer genes, one target per coding exon (438 targets, hg38); Poisson-lognormal counts with the noise of the example run (σ 0.237, ρ 0.64, τ 0.072; 3 samples per run with a noise factor of 2-3; a GC curve per sample); 13 events, each in one sample (homozygous deletions of CDKN2A and of MTAP-CDKN2A-CDKN2B; amplifications of EGFR at 10 copies, with or without EGFRvIII, of MET at 6 and of ERBB2 in half of the tumour cells; deletions of 2 exons of BRCA2 and gains of 1 exon of LDLR, germline or somatic; gain of chromosome 7; losses of 3p and PTEN); purities 0.20-0.70, given as none, as a pathologist's estimate or exact; ifCNV 0.2 and CNVkit on the same counts; 100 runs at this noise and 100 at half of it | Table 5. False `PASS` calls: 0.047 per sample (ifCNV 0.2: 0.019); with a purity, 84-99 % of them are classed `deep_deletion` or `amplification`. Germline changes get somatic classes: with the exact purity, all the BRCA2 deletions found are `deep_deletion` and all the LDLR gains `amplification` |
+| `germline_panel_simulation.py`, `germline_panel_analysis.py` | `ifcnv call --profile germline` on runs of 24 samples, 12 women and 12 men: 31 ALS genes, one target per coding exon (445 targets, hg38; UBQLN2, of one exon, the only gene of X); counts as for the tumour panel; 14 kinds of change chosen to be hard to call, 5 per run, each in 50 of the 140 runs (deletions of one copy of 10 exons of ALS2, of the whole SOD1 and ANG, of 1 exon of TBK1, of the last 2 exons of KIF5A, of exon 1 of CHCHD10 at GC 0.78; duplications of the whole SOD1 and PFN1, of 1 exon of OPTN, of 2 exons of SPG11; a deletion of TARDBP in half of the cells; a deletion of 3 exons of VCP in a sample of noise factor 2.5; a deletion of 2 exons of SETX in 3 samples of the run; a deletion of UBQLN2 in a woman); ifCNV 0.2 and CNVkit on the same counts; 140 runs at this noise and 140 at half of it | Table 6. False `PASS` calls: 0.057 per sample (ifCNV 0.2: 0.024). A change within a gene is found when the segmentation cuts it out; whole genes of few targets are tested with 11 to 16 degrees of freedom; a change shared by PoN members raises the variance it is tested against. Predicted limits of detection match the shares found |
+| `cnvkit_tumour_panel.py`, `cnvkit_germline_panel.py`, `cnvkit_operating_point.py`, `cnvkit_segments.py`, `cbs_short_changes.R` | CNVkit 0.9.14 on the counts of both panels, as `batch -m amplicon` runs it: one bin per target, a reference pooled from the samples of the run, `fix`, CBS at α = 10<sup>−4</sup>, the `ci` filter, threshold calls (for the germline panel, the thresholds its documentation suggests for germline samples), with or without `bintest`; its calls kept at the false-call rate of ifCNV 2 by a threshold on the *p* or the level of their segment; CBS on simulated series to measure the floor of its permutation *p* | At its defaults, 2.3-4.7 false calls per sample on the tumour panel (0.6-4.3 at half noise) and 1.7-3.0 at the calibrated noise on the germline panel. Changes of one to three exons within a gene are not split off: the floor k!/((n − 1)···(n − k + 1)) of the permutation *p* lies above α. At the false-call rate of ifCNV 2, it finds fewer of most changes, more of the EGFR amplifications and of the gain of chromosome 7 (tumour), and of the deletion of ANG (germline) |
 
 **Table 4.** CNVs found (a call of the right type with a reciprocal
 overlap of at least 50 %), all offset scenarios and run sizes (*n* = 12, 24,
@@ -1305,6 +1307,30 @@ Three samples of each run gain EGFR (its amplification, with or without
 EGFRvIII, and the gain of chromosome 7). When the three are called, the
 filter `recurrent` removes them: 6 % of the EGFR amplifications outside the
 noisy samples at this noise, 34 % at half noise (D§13).
+
+**Table 6.** Changes found in the simulated germline panel (`PASS` calls of the right direction over at least half of the change; 140 runs of 24 samples, each kind of change in 50 runs; D§14). Half noise: target noise and gene offsets halved.
+
+| Change | Targets | ifCNV 2 | ifCNV 0.2 | ifCNV 2, half noise | ifCNV 0.2, half noise |
+|---|---|---|---|---|---|
+| ALS2 deletion of 10 exons | 10 | 0.92 | 0 | 0.96 | 0 |
+| SOD1 deletion, whole gene | 5 | 0.58 | 0.32 | 0.86 | 0.52 |
+| SOD1 duplication, whole gene | 5 | 0.04 | 0.08 | 0.82 | 0.22 |
+| PFN1 duplication, whole gene | 3 | 0.04 | 0.08 | 0.50 | 0.18 |
+| ANG deletion, gene of one exon | 1 | 0.08 | 0 | 0.78 | 0 |
+| TBK1 deletion of 1 exon | 1 | 0.60 | 0 | 0.90 | 0 |
+| OPTN duplication of 1 exon | 1 | 0.08 | 0 | 0.62 | 0 |
+| SPG11 duplication of 2 exons | 2 | 0.06 | 0 | 0.70 | 0 |
+| KIF5A deletion of its last 2 exons | 2 | 0.58 | 0 | 0.96 | 0 |
+| CHCHD10 deletion of exon 1 (GC 0.78) | 1 | 0.36 | 0 | 0.82 | 0.04 |
+| TARDBP deletion in 50 % of cells | 5 | 0.02 | 0 | 0.30 | 0 |
+| VCP deletion of 3 exons, noisy sample | 3 | 0 | 0 | 0 | 0 |
+| SETX deletion of 2 exons, in 3 samples | 2 | 0.14 | 0 | 0.14 | 0 |
+| UBQLN2 deletion in a woman (X) | 1 | 0 | 0 | 0 | 0 |
+| False `PASS` calls per sample | | 0.057 | 0.024 | 0.055 | 0.007 |
+
+A change of one or two exons within a gene is found when the segmentation cuts it out (the deletion of one TBK1 exon in 0.92 of the runs where it is cut out, 0.31 otherwise), and the segmentation cuts out the duplications of one or two exons in 0.02 to 0.04 of the runs at this noise. Whole genes of few targets are tested with few degrees of freedom (11 to 16, median), because the variance of the gene offsets is measured on the PoN members (17 per run): the Bonferroni threshold rises from 3.5 to 4.3-4.8. The deletion shared by three samples is tested against a variance that holds the deletions of the other carriers in the PoN; at half noise, where it is found, its calls match and `recurrent` removes them. With one X target, ifCNV 2 compares the X of women and men, and makes no call on X (D§14).
+
+CNVkit, with the thresholds of its documentation for germline samples and a reference pooled from the run, finds the changes of the genes alone on their chromosome in this panel (SOD1, ANG, TARDBP: 0.48 to 1 of the runs) and the deletion of 10 exons (0.94), and few of the changes of one to three exons within a gene (0 to 0.12; 0.02 to 0.30 with `bintest`), with 1.68 false calls per sample. At the false-call rate of ifCNV 2, it finds fewer of every change but the deletion of ANG (0.36 against 0.08) and that of the noisy sample (0.04 against 0). CNVkit was not run at half noise.
 
 The full pipeline takes about 1.7 s for a simulated run of 48 samples and
 599 targets, without the limits of detection (2.3 s with commit 17a67be).
@@ -1381,7 +1407,7 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
 - **Language and dependencies.** Python ≥ 3.11; NumPy ≥ 1.26, pandas
   ≥ 2.2.1, SciPy ≥ 1.10, scikit-learn ≥ 1.4, pysam ≥ 0.22 (D§4).
 - **Licence.** GPL-3.0-or-later.
-- **Tests.** 188 tests (pytest; warnings fail the tests).
+- **Tests.** 194 tests (pytest; warnings fail the tests).
 - **Continuous integration** on Python 3.11 to 3.14 (Linux), macOS, and
   with the oldest declared versions of the dependencies.
 - **Determinism.** One seed (`--seed`) sets the Isolation Forest and the
@@ -1556,15 +1582,21 @@ with a known change and a normal sample, at purities of 0.5, 0.25, 0.15,
    purity under-estimated); decide whether `recurrent` stays a filter.
 9. Flag, or test with more caution, the samples whose noise factor is
    estimated close to the `noisy` threshold: in the simulated tumour panel,
-   the noisy samples left unflagged get 0.36 false calls each, against
-   0.061 for the others; fit the GC trend without the targets of outlying
-   genes (D§13).
-10. Compare with CNVkit (Talevich *et al.* 2016) on the simulated tumour
-    panel, with a reference pooled from the tumours of each run.
+   the 35 samples whose factor is estimated between 1.5 and 2 get 0.31
+   false calls each, against 0.04 to 0.06 below 1.5; fit the GC trend
+   without the targets of outlying genes (D§13).
+10. Comparison with CNVkit (Talevich *et al.* 2016) on the simulated
+    panels: done (D§13, D§14). To do on the validation data (section
+    13.5).
 11. Check the transcripts of the simulated tumour panel against a MANE
     release (Morales *et al.* 2022).
 12. Remove from the Methods what goes to Supplementary material (most of
     sections 11 and 12).
+13. Germline profile (D§14): decide whether `recurrent` stays a filter for
+    changes shared by relatives of a run or by a founder variant; estimate
+    the variance of a target without the co-carriers of a call, or
+    robustly; take the sex of each sample (declared, or inferred from
+    reads of X and Y) when the panel has fewer than three X targets.
 
 ## 18. References
 

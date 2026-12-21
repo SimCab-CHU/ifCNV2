@@ -238,6 +238,33 @@ with one target per coding exon, purities from 0.20 to 0.70), with
   0.94), a germline gain as an amplification (below 0.80).
 - With a purity, most false calls are classed `deep_deletion` or
   `amplification`: the correction divides chance deviations by the purity.
+- CNVkit, run on the same counts at its defaults, finds more of each
+  somatic change at this noise and fewer of the germline deletions of two
+  BRCA2 exons (2 to 19 % of the runs against 41 %), with 2.3 to 4.7 false
+  calls per sample against 0.05 for ifCNV 2.
+
+In a simulated germline panel (`docs/design.md`, section 14, and the full
+report `docs/germline_panel_report.md`: runs of 24 samples, 31 ALS genes with
+one target per coding exon, 14 kinds of change chosen to be hard to call),
+with `--profile germline`:
+
+- A loss of one copy of 10 exons is found in 92 % of the runs, of a whole
+  gene of 5 exons in 58 %, of one or two exons within a gene in 36 to 60 %:
+  such a change is found when the segmentation gives it a unit of its own.
+  A gain of one copy is found in 4 to 8 % of the runs, 50 to 82 % at half
+  the noise.
+- A gene of one to three targets is tested with few degrees of freedom: the
+  loss of the one exon of ANG is found in 8 % of the runs.
+- A change carried by several samples of the run is flagged `recurrent`,
+  and, when its carriers are in the PoN, raises the noise it is tested
+  against.
+- With one target on X, the X of women and men are compared: a loss on the
+  X of a woman is not found.
+- CNVkit, run on the same counts with the thresholds of its documentation
+  for germline samples, finds more of the changes of the genes that are
+  alone on their chromosome in this panel and fewer of the deletions of one
+  or two exons within a gene (0 to 28 % of the runs against 14 to 60 %),
+  with 1.7 false calls per sample against 0.06 for ifCNV 2.
 
 These panels are simulated: the method has not yet been validated on samples
 with known CNVs.

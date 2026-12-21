@@ -1895,12 +1895,15 @@ simulated panel of 30 cancer genes with one target per coding exon. Each run
 has 24 tumour samples with known copy-number changes. `ifcnv call --profile
 somatic` is run on each run three times: without purity, with a purity
 estimated as a pathologist would, and with the exact purity (a ceiling, not
-a use case). ifCNV 0.2 [1] is run on the same counts. The full report, with
-every table, the supplementary analyses
-(`benchmarks/tumour_panel_analysis.py`) and how to reproduce them, is
-`docs/tumour_panel_report.md` (for commit 17a67be); the outputs of the
-scripts are in `benchmarks/results/tumour_panel/` (those of 17a67be in its
-folder `17a67be/`).
+a use case). ifCNV 0.2 [1] and CNVkit [20] are run on the same counts
+(`benchmarks/cnvkit_tumour_panel.py`). The full report, with every table,
+the supplementary analyses (`benchmarks/tumour_panel_analysis.py`,
+`benchmarks/cnvkit_operating_point.py`, `benchmarks/cnvkit_segments.py`,
+`benchmarks/cbs_short_changes.R`) and how to reproduce them, is
+`docs/tumour_panel_report.md`; that of commit 17a67be, which segmented
+whole chromosomes, is `docs/tumour_panel_report_17a67be.md`. The outputs of
+the scripts are in `benchmarks/results/tumour_panel/` (those of 17a67be in
+its folder `17a67be/`).
 
 ### Panel
 
@@ -2303,6 +2306,44 @@ a seventh at half noise (0.007), with no control of their rate. It reports
 genes with a ratio, without bounds within the gene, copy numbers or
 classes.
 
+**CNVkit.** CNVkit 0.9.14 [20] is run on the same counts, sample by sample
+as `batch -m amplicon` runs it: one bin per target, a reference pooled from
+the 24 tumours of the run (each sample in its own), `fix`, CBS [5, 6] at
+α = 10⁻⁴, the `ci` filter and the threshold calls ("no purity"), or `call
+-m clonal` with a purity [41], and `bintest` [65]. At its defaults, it finds
+more of the somatic changes than ifCNV 2 (without purity: the 9p21
+deletion in 95 % of the runs, MET in 90 %, ERBB2 in 79 %, the gain of
+chromosome 7 in 50 %, the loss of 3p in 25 %), fewer of the germline
+deletions of two BRCA2 exons (2 %, 19 % with `bintest`, against 41 %), and
+makes 2.3 to 4.7 false calls per sample: its calls are segments whose level
+passes fixed thresholds of log2, whatever the noise of the sample.
+
+Its segmentation never sets CDKN2A apart from MTAP. CNVkit segments whole
+chromosomes when they hold 101 bins or fewer (`by_arm` [65]), as every
+chromosome of this panel does, and below 200 markers CBS takes the *p* of a
+breakpoint from 10,000 permutations [6]. When k bins stand far from the
+n − k others, a permutation gives about as large a statistic only if it
+places the k bins next to each other on the circle of CBS, with
+probability k!/((n − 1)···(n − k + 1)): a floor under the *p*, above α for
+3 bins of the 11 of chromosome 9 (0.067) or 2 of the 46 of chromosome 13
+(0.044), however large the change (`benchmarks/cbs_short_changes.R`). The
+calls of CNVkit that find CDKN2A extend over MTAP in every run, and those
+that find the losses of 3p and PTEN extend over the other gene of their
+chromosome in 75 to 79 % of the runs.
+
+At the false-call rate of ifCNV 2 (its calls kept when the *p* of their
+segment passes a threshold chosen on the same runs;
+`benchmarks/cnvkit_operating_point.py`), CNVkit finds the EGFR
+amplifications (95 %, 97 % with EGFRvIII) and the gain of chromosome 7
+(36 %) more often than ifCNV 2, and CDKN2A (0 %), the 9p21 deletion (8 %),
+MET (68 %), ERBB2 (48 %) and the losses of 3p and PTEN (4 % and 0 %) less
+often; it keeps none of the changes of one or two exons. At half noise, it
+also finds MET (98 % against 88 %) and ERBB2 (81 % against 79 %) more
+often. The comparison favours ifCNV 2 by its noise model, which is its own,
+and by the absence of off-target bins, which CNVkit's hybrid-capture
+protocol uses; it favours CNVkit by thresholds chosen on the runs they are
+evaluated on.
+
 **Limits of the simulation.** The noise model is that of ifCNV 2 itself
 (Gaussian noise in log2, correlated along genes, with gene offsets), with
 parameters measured on one run of ifCNV 0.2 captured by amplicons; real
@@ -2310,6 +2351,142 @@ tumour panels, captured by hybridisation and often from FFPE samples, may
 differ. The tumour cells are diploid outside the simulated changes (no
 whole-genome doubling), each sample carries at most one event, and the
 purities are uniform between 0.20 and 0.70.
+
+## 14. Simulated germline panel (germline profile)
+
+`benchmarks/germline_panel_simulation.py` tests the germline profile on a
+simulated panel of 31 ALS genes with one target per coding exon, built as
+the tumour panel of section 13. Each run has 24 samples, 12 women and 12
+men, and five kinds of change chosen to be hard to call. `ifcnv call
+--profile germline` is run on each run, and ifCNV 0.2 [1] and CNVkit [20]
+on the same counts (`benchmarks/cnvkit_germline_panel.py`). The full
+report, with every table, the supplementary analyses
+(`benchmarks/germline_panel_analysis.py`,
+`benchmarks/cnvkit_operating_point.py`, `benchmarks/cnvkit_segments.py`)
+and how to reproduce them, is `docs/germline_panel_report.md`. The outputs
+of the scripts are in `benchmarks/results/germline_panel/`.
+
+### Panel and changes
+
+- The 27 genes that at least 6 of the 14 clinical ALS panels compared by
+  Dilliott *et al.* include [66], and NEK1, ANXA11, KIF5A and C9orf72
+  (`benchmarks/data/make_als_panel.py`): 445 targets on hg38, with the
+  RefSeq table and genome of section 13 [55]. ANG has one coding exon, PFN1
+  three, SOD1 and TARDBP five; UBQLN2, of one coding exon, is the only gene
+  of chromosome X.
+- The counts are those of section 13, with the noise of the example run of
+  ifCNV 0.2, a copy number of 2 on the autosomes and on the X of women, 1
+  on the X of men; a second series halves the target noise and the gene
+  offsets.
+- Fourteen kinds of change, each in 50 of the 140 runs: deletions of one
+  copy of 10 exons of ALS2 (a reference), of the whole SOD1 and ANG, of one
+  exon of TBK1, of the last two exons of KIF5A and of exon 1 of CHCHD10
+  (GC 0.78); duplications of the whole SOD1 and PFN1, of one exon of OPTN
+  and two of SPG11; a deletion of TARDBP in half of the cells; a deletion
+  of three exons of VCP in a sample of noise factor 2.5; a deletion of two
+  exons of SETX in three samples of the run; a deletion of UBQLN2 in a
+  woman.
+
+### What the simulation shows
+
+**At the calibrated noise, most deletions are found, few duplications.**
+ifCNV 2 finds the deletion of 10 exons in 92 % of the runs, those of one
+or two exons within a gene in 36 to 60 %, that of the whole SOD1 in 58 %
+and that of ANG in 8 %; the duplications in 4 to 8 %, the mosaic deletion
+of TARDBP in 2 %, the deletion in a noisy sample and that of UBQLN2 never.
+At half noise: 82 to 96 % for the deletions of one or two exons, 78 % for
+ANG, 50 to 82 % for the duplications, 30 % for the mosaic.
+
+**A change within a gene is found when the segmentation cuts it out.** Cut
+out (its unit has exactly its bounds), the deletion of one TBK1 exon is
+found in 92 % of the runs, the last two exons of KIF5A in 81 %, exon 1 of
+CHCHD10 in 63 %; otherwise in 31 %, 0 % and 4 %, by the test of single
+targets or by a larger unit. A change in the middle of a gene takes two
+breakpoints, one at its end takes one, and each pays the penalty of section
+9: the exon of TBK1 is cut out in 48 % of the runs, the last two exons of
+KIF5A in 72 %, the duplications of one or two exons in 2 to 4 % (54 to 72 %
+at half noise).
+
+**Small genes are tested with few degrees of freedom.** The test of a
+whole gene has 10.8 (one target) to 15.7 (16 targets or more) degrees of
+freedom in median: the variance of the gene offsets is measured on the PoN
+members (17 per run), section 10. The threshold of Bonferroni over the 31
+units of a sample at α/3 rises from 3.5 with known variances to 4.3-4.8. A
+deletion of one copy of ANG shifts its level by 3.4 standard errors (median),
+that of SOD1 by 5.3; a duplication of 3 to 5 targets by 2.7 to 3.1.
+
+**A change shared by PoN members raises its own noise.** The deletion of
+SETX, in three samples of each run, is rarely set apart by the Isolation
+Forest (2.2 of its 3 carriers are PoN members, on average). The variance of
+a target is measured on the PoN members, each against the others (section
+8): a carrier is tested against a variance that holds the deletions of the
+other carriers in the PoN. The SD of the deleted targets grows from 0.30
+with one carrier in the PoN to 0.44 with three, against 0.25 for the other
+targets of SETX, and the deletion is found in 22 % and 3 % of the
+carriers.
+None of these targets is flagged `hypervariable`: two targets with excess
+variance do not pass the Benjamini-Hochberg correction over the run. At
+half noise, the deletion is found in 88 % of its carriers, but 111 of these
+132 only by calls flagged `recurrent` (the three carriers' calls match),
+which removes them (14 % `PASS`).
+
+**`noisy` removes what a noisy sample shows.** The deletion of three VCP
+exons in a sample of noise factor 2.5 is never found at the calibrated
+noise; at half noise, in 42 % of the runs, always by calls flagged `noisy`.
+
+**X with one target.** ifCNV 2 forms X dosage groups from three X targets
+(section 7). With the one target of UBQLN2, all samples are compared: the
+SD of the X target is that of a mixture of one and two copies
+(0.64 in median over the runs, against 0.25 for the targets of the
+autosomes), and the
+deletion in a woman is never found (−0.44 in log2, 0.55 standard errors).
+
+**The limits of detection predict what is found.** For the changes of one
+exon, the mean probability of a call that `lod.tsv` gives at the changed
+exon matches the share found within the sampling error at the calibrated
+noise (5, 33 and 66 % found for 0.05, 0.33 and 0.66 predicted; section 12),
+and is a little low between 0.5 and 0.95 at half noise (88 % found for
+0.67, 97 % for 0.89). In the samples without a change
+and without raised noise, 14 % of the exons of the autosomes reach 95 % for
+a deletion of one copy, and none for a duplication (92 % and 28 % at half
+noise).
+
+**False calls.** 6 % of the samples get at least one false `PASS` call on
+the autosomes (0.057 per sample; 0.055 at half noise), for α = 0.05; none
+on X. ifCNV 0.2: 0.024 and 0.007.
+
+**ifCNV 0.2** finds the changes of whole small genes, the deletion of SOD1
+(32 % of the runs; 52 % at half noise) and the duplications of SOD1 (8 %;
+22 %) and PFN1 (8 %; 18 %), and none of the others: its calls cover whole
+genes.
+
+**CNVkit.** CNVkit 0.9.14 [20] is run on the same counts as on the tumour
+panel (section 13), with the thresholds its documentation suggests for
+germline samples (−1.1, −0.4, +0.3 and +0.7 in log2) and a reference pooled
+from the 24 samples of the run. No chromosome of this panel holds more than
+101 bins (chromosome 2 has 96 after `fix`), so CNVkit segments each one
+whole [65], and the floor of the permutation *p* of CBS (section 13) is 1
+for one bin and 0.002 to 0.054 for two or three bins among 31 to 53: it
+finds few of the changes of one to three exons within a gene (0 to 12 % of
+the runs; 2 to 30 % with `bintest`). It finds the deletion of 10 exons of
+ALS2 in 94 % of the runs, and the changes of the three genes that are alone
+on their chromosome in this panel, which are their own segment: the
+deletion and the duplication of SOD1 in 100 % and 84 %, the deletion of ANG
+in 94 %, the mosaic deletion of TARDBP in 48 %. It makes 1.68 false calls
+per sample on the autosomes (72 % of the samples with any; 5.7 per noisy
+sample), 82 % of them over a whole chromosome. It infers the sex of each
+sample from the one X target, wrongly for 20 % of the samples: the woman
+with the deletion of UBQLN2 is taken for a man in 45 of the 50 runs, and
+the deletion is found in 64 %, with the right copy number in 2 of the 32.
+At the false-call rate of ifCNV 2 (*p* ≤ 1.7 × 10⁻⁷ or |log2| ≥ 1.095,
+chosen on the same runs; `benchmarks/cnvkit_operating_point.py`), it finds
+fewer of every change than ifCNV 2 but the deletions of ANG (36 % against
+8 %) and in the noisy sample (4 % against 0 %). It was not run at half noise.
+
+**Limits of the simulation.** The noise model is that of ifCNV 2 itself,
+with the parameters of one run captured by amplicons; each run holds five
+kinds of hard changes in 24 samples, far more than a routine run; the
+changes are in coding exons only.
 
 ## References
 
@@ -2504,3 +2681,18 @@ purities are uniform between 0.20 and 0.70.
     penetrance parameters from case-control data. *Am J Hum Genet*
     2007;80:605-615.
     [doi:10.1086/512821](https://doi.org/10.1086/512821)
+65. CNVkit 0.9.14, source code: `batch_run_sample` and the defaults of
+    `batch` (<https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/batch.py>),
+    the bins dropped by `fix`
+    (<https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/fix.py>,
+    <https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/params.py>), `bintest`
+    (<https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/bintest.py>) and
+    `by_arm` (<https://github.com/etal/cnvkit/blob/v0.9.14/skgenome/gary.py>);
+    the inference of sex: `verify_sample_sex`
+    (<https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/cmdutil.py>), `guess_xx`
+    (<https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/cnary.py>) and
+    `infer_sexes` (<https://github.com/etal/cnvkit/blob/v0.9.14/cnvlib/reference.py>).
+66. Dilliott AA, Al Nasser A, Elnagheeb M *et al.* Clinical testing panels for
+    ALS: global distribution, consistency, and challenges. *Amyotroph Lateral
+    Scler Frontotemporal Degener* 2023;24:420-435.
+    [doi:10.1080/21678421.2023.2173015](https://doi.org/10.1080/21678421.2023.2173015)
